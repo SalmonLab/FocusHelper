@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "FocusHelper Web",
+  "version": "0.1.0",
+  "description": "Web ページを一文ずつ読むためのフォーカスモード",
+  "minimum_chrome_version": "109",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "action": {
+    "default_title": "FocusHelper Web を切り替える"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+F"
+      }
+    }
+  }
+}
