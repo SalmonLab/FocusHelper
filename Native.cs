@@ -1,0 +1,89 @@
+using System.Runtime.InteropServices;
+using System.Text;
+
+internal static class Native
+{
+    internal delegate nint Hook(int code, nint message, nint data);
+    internal delegate bool EnumWindow(nint window, nint data);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct ScreenPoint { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Rect
+    {
+        public int Left, Top, Right, Bottom;
+        public readonly Rectangle Bounds => Rectangle.FromLTRB(Left, Top, Right, Bottom);
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern nint SetWindowsHookEx(int id, Hook callback, nint module, uint thread);
+    [DllImport("user32.dll")] internal static extern bool UnhookWindowsHookEx(nint hook);
+    [DllImport("user32.dll")] internal static extern nint CallNextHookEx(nint hook, int code, nint message, nint data);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    internal static extern nint GetModuleHandle(string? module);
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool RegisterHotKey(nint window, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(nint window, int id);
+    [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        public uint Size, Flags;
+        public nint Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public Rect CaretBounds;
+    }
+
+    internal static bool DocumentHasKeyboardFocus(nint pane)
+    {
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        return GetGUIThreadInfo(0, ref info) && (info.Focus == pane || IsChild(pane, info.Focus));
+    }
+    [DllImport("user32.dll")] internal static extern bool IsWindowVisible(nint window);
+    [DllImport("user32.dll")] internal static extern bool IsChild(nint parent, nint child);
+    [DllImport("user32.dll")] internal static extern nint WindowFromPoint(ScreenPoint point);
+    [DllImport("user32.dll")] internal static extern bool GetClientRect(nint window, out Rect rect);
+    [DllImport("user32.dll")] internal static extern bool ClientToScreen(nint window, ref ScreenPoint point);
+    [DllImport("user32.dll")] internal static extern bool EnumChildWindows(nint parent, EnumWindow callback, nint data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(nint window, StringBuilder name, int capacity);
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromWindow(nint window, uint objectId, in Guid iid,
+        [MarshalAs(UnmanagedType.IDispatch)] out object result);
+
+    internal static string ClassName(nint window)
+    {
+        var name = new StringBuilder(64);
+        GetClassName(window, name, name.Capacity);
+        return name.ToString();
+    }
+
+    internal static List<nint> DocumentPanes(nint root)
+    {
+        var panes = new List<nint>();
+        if (ClassName(root) != "OpusApp") return panes;
+        EnumChildWindows(root, (child, _) =>
+        {
+            if (IsWindowVisible(child) && ClassName(child) == "_WwG") panes.Add(child);
+            return true;
+        }, 0);
+        return panes;
+    }
+
+    internal static Rectangle ClientBounds(nint window)
+    {
+        var origin = new ScreenPoint();
+        return GetClientRect(window, out var size) && ClientToScreen(window, ref origin)
+            ? new Rectangle(origin.X, origin.Y, size.Right, size.Bottom) : Rectangle.Empty;
+    }
+
+    internal static object WordWindow(nint pane)
+    {
+        var dispatch = new Guid("00020400-0000-0000-C000-000000000046");
+        Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(pane, unchecked((uint)-16), in dispatch, out var result));
+        return result;
+    }
+}
