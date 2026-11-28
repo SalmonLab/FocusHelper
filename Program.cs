@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.CSharp.RuntimeBinder;
+using System.Windows.Automation;
 
 internal static class Program
 {
@@ -78,6 +79,11 @@ internal sealed class Resident : ApplicationContext
     private readonly nint mouseHook;
     private readonly nint keyboardHook;
     private WordFocus? word;
+    private ChromeFocus? chrome;
+    private nint chromeRoot;
+    private Rectangle chromeViewport;
+    private Rectangle[] chromeFragments = [];
+    private bool chromePageHasFocus;
     private nint documentRoot;
     private Rectangle lastViewport;
     private (Rectangle?, Rectangle?) lastAnchors;
@@ -103,7 +109,7 @@ internal sealed class Resident : ApplicationContext
         menu.Items.Add("終了", null, (_, _) => ExitThread());
         tray = new NotifyIcon { Icon = SystemIcons.Application, ContextMenuStrip = menu, Visible = true };
         _ = dimmer.Handle; // Task dispatch remains available while the overlay is hidden.
-        refresh.Tick += (_, _) => OnWord(() => Render());
+        refresh.Tick += (_, _) => OnDocument(() => Render());
         SetStatus();
     }
 
@@ -111,16 +117,17 @@ internal sealed class Resident : ApplicationContext
     {
         enabled = !enabled;
         word = null;
+        ClearChrome();
         dimmer.Hide();
         if (enabled)
         {
-            Render();
+            OnDocument(() => Render());
             refresh.Start();
         }
         else refresh.Stop();
         SetStatus();
         tray.ShowBalloonTip(2000, "FocusHelper",
-            enabled ? "オンになりました。Word の本文をクリックして文を選んでください。"
+            enabled ? "オンになりました。本文をクリックして文を選んでください。"
                 : "オフになりました。",
             ToolTipIcon.None);
     }
@@ -129,8 +136,8 @@ internal sealed class Resident : ApplicationContext
     {
         tray.Icon = enabled ? SystemIcons.Information : SystemIcons.Application;
         tray.Text = !enabled ? "FocusHelper：オフ"
-            : word?.HasSentence == true ? "FocusHelper：文にフォーカス中"
-            : "FocusHelper：Word の本文をクリックしてください";
+            : word?.HasSentence == true || chrome?.HasSentence == true ? "FocusHelper：文にフォーカス中"
+            : "FocusHelper：本文をクリックしてください";
         toggleItem.Text = enabled ? "オフにする (Ctrl+Alt+F)" : "オンにする (Ctrl+Alt+F)";
     }
 
@@ -148,10 +155,18 @@ internal sealed class Resident : ApplicationContext
             var point = Marshal.PtrToStructure<Native.ScreenPoint>(data);
             nint root = Native.GetForegroundWindow();
             nint pane = Native.WindowFromPoint(point);
+            if (root == chromeRoot && chromeViewport.Contains(point.X, point.Y) &&
+                (pane == root || pane == dimmer.Handle || Native.IsChild(root, pane)))
+            {
+                capturedClick = true;
+                dimmer.BeginInvoke(() => OnDocument(() => PickChrome(root, new Point(point.X, point.Y))));
+                return 1;
+            }
+
             if (Native.ClassName(root) == "OpusApp" && Native.ClassName(pane) == "_WwG" && Native.IsChild(root, pane))
             {
                 capturedClick = true;
-                dimmer.BeginInvoke(() => OnWord(() => Pick(root, pane, new Point(point.X, point.Y))));
+                dimmer.BeginInvoke(() => OnDocument(() => Pick(root, pane, new Point(point.X, point.Y))));
                 return 1;
             }
         }
@@ -169,7 +184,7 @@ internal sealed class Resident : ApplicationContext
             if (capturedKeys.Contains(key) && key is 0x46 or 0x1B) return 1;
             if (key == 0x46 && Native.GetAsyncKeyState(0x11) < 0 &&
                 Native.GetAsyncKeyState(0x12) < 0 && Native.GetAsyncKeyState(0x10) >= 0 &&
-                Native.ClassName(Native.GetForegroundWindow()) == "OpusApp")
+                IsSupportedWindow(Native.GetForegroundWindow()))
             {
                 capturedKeys.Add(key);
                 dimmer.BeginInvoke(Toggle);
@@ -178,7 +193,7 @@ internal sealed class Resident : ApplicationContext
         }
 
         if (key == 0x1B && message == 0x0100 &&
-            Native.ClassName(Native.GetForegroundWindow()) == "OpusApp")
+            (Native.GetForegroundWindow() == chromeRoot || Native.ClassName(Native.GetForegroundWindow()) == "OpusApp"))
         {
             if (enabled && capturedKeys.Add(key))
                 dimmer.BeginInvoke(() => { if (enabled) Toggle(); });
@@ -186,23 +201,79 @@ internal sealed class Resident : ApplicationContext
         }
 
         if (enabled && message == 0x0100 && (key == 0x26 || key == 0x28) &&
-            word is { HasSentence: true } current && documentRoot == Native.GetForegroundWindow() &&
-            Native.DocumentHasKeyboardFocus(current.Pane) &&
             Native.GetAsyncKeyState(0x10) >= 0 && Native.GetAsyncKeyState(0x11) >= 0 &&
             Native.GetAsyncKeyState(0x12) >= 0 &&
             Native.GetAsyncKeyState(0x5B) >= 0 && Native.GetAsyncKeyState(0x5C) >= 0)
         {
-            capturedKeys.Add(key);
-            dimmer.BeginInvoke(() => OnWord(() =>
+            nint root = Native.GetForegroundWindow();
+            bool chromeArrows = root == chromeRoot && chromePageHasFocus && chrome?.HasSentence == true;
+            bool wordArrows = root == documentRoot && word?.HasSentence == true && Native.DocumentHasKeyboardFocus(word.Pane);
+            if (chromeArrows || wordArrows)
             {
-                if (!enabled || word != current || documentRoot != Native.GetForegroundWindow()) return;
-                current.Move(key == 0x26 ? -1 : 1, Native.ClientBounds(current.Pane));
-                Render(force: true);
-            }));
-            return 1;
+                capturedKeys.Add(key);
+                dimmer.BeginInvoke(() => OnDocument(() => Move(root, key == 0x26 ? -1 : 1)));
+                return 1;
+            }
         }
 
         return Native.CallNextHookEx(keyboardHook, code, message, data);
+    }
+
+    private static bool IsSupportedWindow(nint root) => Native.ClassName(root) == "OpusApp" || Native.IsChromeWindow(root);
+
+    private void Move(nint root, int step)
+    {
+        if (!enabled || root != Native.GetForegroundWindow()) return;
+        if (root == chromeRoot) chrome?.Move(step);
+        else if (root == documentRoot && word is { } current)
+            current.Move(step, Native.ClientBounds(current.Pane));
+        Render(force: true);
+    }
+
+    private void PickChrome(nint root, Point point)
+    {
+        if (!enabled || root != Native.GetForegroundWindow() || root != chromeRoot || chrome is null) return;
+        if (!chrome.Pick(point)) return;
+        SetStatus();
+        Render(force: true);
+    }
+
+    private void ClearChrome()
+    {
+        chrome = null;
+        chromeRoot = 0;
+        chromeViewport = Rectangle.Empty;
+        chromeFragments = [];
+        chromePageHasFocus = false;
+    }
+
+    private void RenderChrome(nint root, bool force)
+    {
+        if (root != chromeRoot)
+        {
+            ClearChrome();
+            chromeRoot = root;
+            force = true;
+        }
+
+        chrome ??= ChromeFocus.Connect(root);
+        if (chrome is null || chrome.Viewport.IsEmpty)
+        {
+            chrome = null;
+            chromeViewport = Rectangle.Empty;
+            chromePageHasFocus = false;
+            dimmer.Hide();
+            return;
+        }
+
+        var viewport = chrome.Viewport;
+        var fragments = chrome.Measure(viewport);
+        chromePageHasFocus = chrome.HasSentence && chrome.HasPageKeyboardFocus;
+        if (chrome.CenterStep(viewport, fragments)) fragments = [];
+        if (force || !dimmer.Visible || viewport != chromeViewport || !fragments.AsSpan().SequenceEqual(chromeFragments))
+            dimmer.Display(viewport, fragments);
+        chromeViewport = viewport;
+        chromeFragments = fragments;
     }
 
     private void Pick(nint root, nint pane, Point point)
@@ -222,9 +293,19 @@ internal sealed class Resident : ApplicationContext
     private void Render(bool force = false)
     {
         if (!enabled) return;
+        var root = Native.GetForegroundWindow();
+        if ((root != 0 && root == chromeRoot) || Native.IsChromeWindow(root))
+        {
+            RenderChrome(root, force);
+            return;
+        }
+        if (chromeRoot != 0)
+        {
+            ClearChrome();
+            dimmer.Hide();
+        }
         if (word is not { HasSentence: true } current)
         {
-            var root = Native.GetForegroundWindow();
             var panes = Native.DocumentPanes(root);
             var pane = panes.Find(Native.DocumentHasKeyboardFocus);
             if (pane == 0 && panes.Count != 0) pane = panes[0];
@@ -262,13 +343,14 @@ internal sealed class Resident : ApplicationContext
         else dimmer.Display(viewport, fragments);
     }
 
-    private void OnWord(Action operation)
+    private void OnDocument(Action operation)
     {
         try { operation(); }
-        catch (Exception error) when (error is COMException or RuntimeBinderException or InvalidCastException)
+        catch (Exception error) when (error is COMException or RuntimeBinderException or InvalidCastException or ElementNotAvailableException or InvalidOperationException)
         {
             System.Diagnostics.Debug.WriteLine(error);
             word = null;
+            ClearChrome();
             dimmer.Hide();
             SetStatus();
         }

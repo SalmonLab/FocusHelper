@@ -1,5 +1,7 @@
 # FocusHelper Web
 
+Chrome のページ本体は Windows 常駐アプリだけで利用できる。Chrome を前面にして Ctrl+Alt+F で開始し、本文クリックと上下キーで文を選ぶ。Esc で終了する。このページの残りは旧拡張機能の導入手順。常駐版を使う場合は旧拡張機能を無効にする。
+
 Chrome または Edge で普通の Web ページを、一文ずつ読むための拡張機能です。Word と同じ Ctrl+Alt+F を使います。Word 版は Word が前面のときにキーを扱い、Web 版はページ側でキーを受け取ります。
 
 1. Chrome の拡張機能ページ（`chrome://extensions`）または Edge の拡張機能ページ（`edge://extensions`）を開き、開発者モードをオンにする。

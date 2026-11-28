@@ -22,8 +22,7 @@ internal static class Native
     [DllImport("user32.dll")] internal static extern nint CallNextHookEx(nint hook, int code, nint message, nint data);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     internal static extern nint GetModuleHandle(string? module);
-    [DllImport("user32.dll", SetLastError = true)]
-    internal static extern bool RegisterHotKey(nint window, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out int process);
     [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
@@ -58,6 +57,21 @@ internal static class Native
         var name = new StringBuilder(64);
         GetClassName(window, name, name.Capacity);
         return name.ToString();
+    }
+
+    internal static bool IsChromeWindow(nint root)
+    {
+        if (ClassName(root) != "Chrome_WidgetWin_1") return false;
+        GetWindowThreadProcessId(root, out int processId);
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(processId);
+            return process.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     internal static List<nint> DocumentPanes(nint root)

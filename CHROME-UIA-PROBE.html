@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>FocusHelper · Chrome の UI Automation 検証</title>
+<style>
+body{max-width:900px;margin:48px auto;padding:0 24px;font:16px/1.75 system-ui,sans-serif;color:#182534;background:#fafcff}
+h1,h2{line-height:1.35}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:10px;border-bottom:1px solid #ced8e2;vertical-align:top}thead{background:#e9f1fa}code{overflow-wrap:anywhere}
+</style>
+<h1>Chrome の UI Automation 検証</h1>
+<p>Chrome のページ本体では、拡張機能を使わず一文の強調と中央スクロールを再現できた。ページ内の独立したスクロール枠では同じ方式で安定した動作を確認できなかった。</p>
+<h2>環境と方法</h2>
+<p>Windows 上の Chrome 158.0.8127.38 とローカルの検証ページを使用。拡張機能のフォーカス機能は起動せず、外部の Windows プロセスだけで UI Automation を呼び出した。試作は日本語の句点・疑問符・感嘆符で文を区切り、文字範囲を画面座標に変換した。描画には非アクティブの半透明ウィンドウを使用した。</p>
+<h2>実測結果</h2>
+<table><thead><tr><th scope="col">観点</th><th scope="col">観測結果</th></tr></thead><tbody>
+<tr><td>文の特定と強調</td><td>クリック相当の画面座標から対象文を特定。太字をまたぐ4表示行を6矩形で取得。同じ行の前の文の背景サンプルの赤成分は255から108へ変化し、対象文は240のまま。</td></tr>
+<tr><td>ページ本体の中央寄せ</td><td>文の上下端の中点と文書表示領域の中点との差を測定。折り返し文0.5 px、次の文0.5 px、前の文0 px、離れた文0 px。対象が見えてから <code>ScrollPattern.SetScrollPercent</code> と再計測で補正した。</td></tr>
+<tr><td>画面外とページ末尾</td><td><code>TextPatternRange.ScrollIntoView</code> 単独では、対象文を通り越してページ端へ飛ぶケースがあった。ページ末尾はスクロール位置100%で停止し、末尾の文が表示された。</td></tr>
+<tr><td>独立したスクロール枠</td><td>枠自身の <code>ScrollPattern</code> を取得。本体のスクロール位置を維持しながら枠だけ動かせた。百分率を段階的に変えた試行では中央から0.5 pxの位置を観測したが、再試行で同じ指定後に対象矩形を取得できない場合があった。画面外から一貫して中央へ移すことは未達。</td></tr>
+<tr><td>ブラウザーの選択状態</td><td>検証開始時に選択した文字列が、強調表示とスクロールの後も同じだった。</td></tr>
+</tbody></table>
+<h2>実装への判断</h2>
+<p>Windows アプリに統合する場合は、まずページ本体に対して文字範囲、暗幕、中央寄せを実装できる。画面外の文の探索と独立スクロール枠は追加検証が必要。今回の試作は単一ページで、実アプリのマウス・キー入力への接続、長大なページ、同じ文が繰り返されるページ、iframe、動的ページ、異なる DPI やブラウザー倍率は未検証。</p>
+<p><a href="https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextpattern-rangefrompoint">RangeFromPoint</a> · <a href="https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.text.textpatternrange.getboundingrectangles">GetBoundingRectangles</a> · <a href="https://learn.microsoft.com/dotnet/api/system.windows.automation.scrollpattern">ScrollPattern</a></p>
+</html>
