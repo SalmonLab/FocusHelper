@@ -67,35 +67,6 @@ internal sealed class Dimmer : Form
 
 internal sealed class Resident : ApplicationContext
 {
-    private sealed class HotkeyWindow : NativeWindow, IDisposable
-    {
-        private readonly Action toggle;
-
-        internal HotkeyWindow(Action toggle)
-        {
-            this.toggle = toggle;
-            CreateHandle(new CreateParams { Parent = new nint(-3) });
-            if (Native.RegisterHotKey(Handle, 1, 0x4003, 'F')) return;
-            var error = new Win32Exception(Marshal.GetLastWin32Error(),
-                "Ctrl+Alt+F を登録できませんでした。既に使われている可能性があります。");
-            DestroyHandle();
-            throw error;
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == 0x0312) toggle();
-            else base.WndProc(ref m);
-        }
-
-        public void Dispose()
-        {
-            Native.UnregisterHotKey(Handle, 1);
-            DestroyHandle();
-        }
-    }
-
-    private readonly HotkeyWindow hotkey;
     private readonly Dimmer dimmer = new();
     private readonly NotifyIcon tray;
     private readonly ContextMenuStrip menu = new();
@@ -116,7 +87,6 @@ internal sealed class Resident : ApplicationContext
 
     internal Resident()
     {
-        hotkey = new HotkeyWindow(Toggle);
         mouseCallback = MouseEvent;
         keyboardCallback = KeyboardEvent;
         mouseHook = Native.SetWindowsHookEx(14, mouseCallback, Native.GetModuleHandle(null), 0);
@@ -126,7 +96,6 @@ internal sealed class Resident : ApplicationContext
             var error = new Win32Exception(Marshal.GetLastWin32Error(), "入力フックを開始できませんでした。");
             if (mouseHook != 0) Native.UnhookWindowsHookEx(mouseHook);
             if (keyboardHook != 0) Native.UnhookWindowsHookEx(keyboardHook);
-            hotkey.Dispose();
             throw error;
         }
 
@@ -195,7 +164,21 @@ internal sealed class Resident : ApplicationContext
         if (code < 0) return Native.CallNextHookEx(keyboardHook, code, message, data);
         int key = Marshal.ReadInt32(data);
         if ((message == 0x0101 || message == 0x0105) && capturedKeys.Remove(key)) return 1;
-        if (key == 0x1B && message == 0x0100)
+        if (message is 0x0100 or 0x0104)
+        {
+            if (capturedKeys.Contains(key) && key is 0x46 or 0x1B) return 1;
+            if (key == 0x46 && Native.GetAsyncKeyState(0x11) < 0 &&
+                Native.GetAsyncKeyState(0x12) < 0 && Native.GetAsyncKeyState(0x10) >= 0 &&
+                Native.ClassName(Native.GetForegroundWindow()) == "OpusApp")
+            {
+                capturedKeys.Add(key);
+                dimmer.BeginInvoke(Toggle);
+                return 1;
+            }
+        }
+
+        if (key == 0x1B && message == 0x0100 &&
+            Native.ClassName(Native.GetForegroundWindow()) == "OpusApp")
         {
             if (enabled && capturedKeys.Add(key))
                 dimmer.BeginInvoke(() => { if (enabled) Toggle(); });
@@ -298,7 +281,6 @@ internal sealed class Resident : ApplicationContext
             Native.UnhookWindowsHookEx(mouseHook);
             Native.UnhookWindowsHookEx(keyboardHook);
             refresh.Dispose();
-            hotkey.Dispose();
             tray.Dispose();
             menu.Dispose();
             dimmer.Dispose();

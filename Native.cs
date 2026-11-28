@@ -24,7 +24,6 @@ internal static class Native
     internal static extern nint GetModuleHandle(string? module);
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern bool RegisterHotKey(nint window, int id, uint modifiers, uint key);
-    [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(nint window, int id);
     [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
