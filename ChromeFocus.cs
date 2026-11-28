@@ -4,15 +4,17 @@ using System.Windows.Automation.Text;
 
 internal sealed class ChromeFocus
 {
-    private static readonly Regex SentenceEnd = new("""[。！？]+[」』】”’"）)]*|[.!?]+[」』】”’"）)]*(?=\s|$)|\r\n?|\n""",
+    private static readonly Regex SentenceEnd = new("""[。！？؟]+[」』】”’"）)]*|[.!?]+[」』】”’"）)]*(?=\s|$)|\r\n?|\n""",
         RegexOptions.CultureInvariant);
     private static readonly Condition VisibleDocument = new AndCondition(
         new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
         new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
         new PropertyCondition(AutomationElement.IsTextPatternAvailableProperty, true));
-    private readonly AutomationElement document;
-    private readonly TextPattern text;
-    private readonly ScrollPattern? scroll;
+    private readonly AutomationElement mainDocument;
+    private AutomationElement document;
+    private AutomationElement scrollElement;
+    private TextPattern text;
+    private ScrollPattern? scroll;
     private TextPatternRange? sentence;
     private TextPatternRange? previousSentence;
     private string? sentenceText;
@@ -21,13 +23,19 @@ internal sealed class ChromeFocus
     private int remainingSteps;
     private double originalPercent;
     private long settleUntil;
+    private (string Text, int Offset)[] phrases = [];
+    private string fullText = "";
+    private int sentenceIndex = -1;
+    private long indexedAt;
+    private TextPatternRange? measuredSentence;
+    private Rectangle[] measuredBoxes = [];
+    private Rectangle[] measuredFragments = [];
+    internal bool IsCentering => remainingSteps > 0;
 
     private ChromeFocus(AutomationElement document, TextPattern text)
     {
-        this.document = document;
+        mainDocument = this.document = scrollElement = document;
         this.text = text;
-        if (document.TryGetCurrentPattern(ScrollPattern.Pattern, out var provider))
-            scroll = (ScrollPattern)provider;
     }
 
     internal static ChromeFocus? Connect(nint root)
@@ -38,48 +46,115 @@ internal sealed class ChromeFocus
     }
 
     internal bool HasSentence => sentence is not null;
-    internal Rectangle Viewport => document.Current.IsOffscreen
-        ? Rectangle.Empty : ScreenRectangle(document.Current.BoundingRectangle);
-    internal bool HasPageKeyboardFocus
-    {
-        get
-        {
-            var element = AutomationElement.FocusedElement;
-            var walker = TreeWalker.RawViewWalker;
-            for (int depth = 0; element is not null && depth < 40; depth++, element = walker.GetParent(element))
-            {
-                if (document.Equals(element)) return true;
-                if (element.Current.ControlType is var type &&
-                    (type == ControlType.Edit || type == ControlType.ComboBox ||
-                     type == ControlType.ToolBar || type == ControlType.Window)) return false;
-            }
-            return false;
-        }
-    }
-
+    internal Rectangle Viewport => mainDocument.Current.IsOffscreen
+        ? Rectangle.Empty : ScreenRectangle(mainDocument.Current.BoundingRectangle);
     internal bool Pick(Point point)
     {
-        var hit = text.RangeFromPoint(new System.Windows.Point(point.X, point.Y));
-        if (hit is null) return false;
-        var paragraph = hit.Clone();
-        paragraph.ExpandToEnclosingUnit(TextUnit.Paragraph);
-        var candidate = FindAtPoint(paragraph, hit, point, out var phrase)
-            ?? FindAtPoint(text.DocumentRange, hit, point, out phrase);
-        if (candidate is null) return false;
-        if (!HasPageKeyboardFocus) document.SetFocus();
-        sentence = candidate;
-        sentenceText = phrase;
-        previousSentence = null;
-        remainingSteps = 0;
-        return true;
+        var walker = TreeWalker.RawViewWalker;
+        var screenPoint = new System.Windows.Point(point.X, point.Y);
+        var clicked = AutomationElement.FromPoint(screenPoint);
+        var pickedDocument = mainDocument;
+        for (var element = clicked; element is not null; element = walker.GetParent(element))
+        {
+            if (element.Current.ControlType == ControlType.Document &&
+                element.TryGetCurrentPattern(TextPattern.Pattern, out _))
+            {
+                pickedDocument = element;
+                break;
+            }
+        }
+
+        foreach (var candidate in DocumentsAt(pickedDocument, point))
+        {
+            if (!candidate.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) continue;
+            var provider = (TextPattern)pattern;
+            var hit = provider.RangeFromPoint(screenPoint);
+            if (hit is null) continue;
+            var paragraph = hit.Clone();
+            paragraph.ExpandToEnclosingUnit(TextUnit.Paragraph);
+            var range = FindAtPoint(paragraph, hit, point, out var phrase)
+                ?? FindAtPoint(provider.DocumentRange, hit, point, out phrase);
+            if (range is null) continue;
+
+            document = candidate;
+            text = provider;
+            sentence = range;
+            sentenceText = phrase;
+            sentenceIndex = -1;
+            indexedAt = 0;
+            previousSentence = null;
+            remainingSteps = 0;
+            FindScrollContainer(range, clicked, point);
+            return true;
+        }
+        return false;
+    }
+
+    private IEnumerable<AutomationElement> DocumentsAt(AutomationElement picked, Point point)
+    {
+        if (!picked.Equals(mainDocument)) yield return picked;
+        var documents = mainDocument.FindAll(TreeScope.Descendants, VisibleDocument);
+        for (int index = documents.Count - 1; index >= 0; index--)
+        {
+            var item = documents[index];
+            if (!item.Equals(picked) && ScreenRectangle(item.Current.BoundingRectangle).Contains(point))
+                yield return item;
+        }
+        yield return mainDocument;
+    }
+
+    private void FindScrollContainer(TextPatternRange range, AutomationElement? clicked, Point point)
+    {
+        var walker = TreeWalker.RawViewWalker;
+        foreach (var start in ScrollAnchors(range, clicked))
+        {
+            for (var element = start; element is not null; element = walker.GetParent(element))
+            {
+                if (ScreenRectangle(element.Current.BoundingRectangle).Contains(point) &&
+                    element.TryGetCurrentPattern(ScrollPattern.Pattern, out var pattern) &&
+                    ((ScrollPattern)pattern).Current.VerticallyScrollable)
+                {
+                    scroll = (ScrollPattern)pattern;
+                    scrollElement = element;
+                    return;
+                }
+                if (mainDocument.Equals(element)) break;
+            }
+        }
+        scroll = null;
+        scrollElement = document;
+    }
+
+    private IEnumerable<AutomationElement?> ScrollAnchors(TextPatternRange range, AutomationElement? clicked)
+    {
+        yield return clicked;
+        yield return range.GetEnclosingElement();
+        yield return document;
     }
 
     private static TextPatternRange? FindAtPoint(TextPatternRange scope, TextPatternRange hit, Point point,
         out string? selectedText)
     {
+        var phrases = Split(scope.GetText(-1)).ToArray();
+        var prefix = scope.Clone();
+        prefix.MoveEndpointByRange(TextPatternRangeEndpoint.End, hit, TextPatternRangeEndpoint.Start);
+        int offset = prefix.GetText(-1).Length;
+        int index = Array.FindLastIndex(phrases, item => item.Offset <= offset);
+        if (index >= 0)
+        {
+            var item = phrases[index];
+            var candidate = AdjacentRange(hit, item.Offset - offset, item.Text.Length);
+            if (candidate.GetText(-1).Trim() == item.Text &&
+                candidate.GetBoundingRectangles().Any(rect => ScreenRectangle(rect).Contains(point)))
+            {
+                selectedText = item.Text;
+                return candidate;
+            }
+        }
+
         var search = scope.Clone();
         selectedText = null;
-        foreach (var (phrase, _) in Split(scope.GetText(-1)))
+        foreach (var (phrase, _) in phrases)
         {
             var found = search.FindText(phrase, false, false);
             if (found is null) continue;
@@ -106,46 +181,32 @@ internal sealed class ChromeFocus
     {
         if (sentence is null || sentenceText is null) return false;
         var documentRange = text.DocumentRange;
-        var phrases = Split(documentRange.GetText(-1)).ToArray();
-        var prefix = documentRange.Clone();
-        prefix.MoveEndpointByRange(TextPatternRangeEndpoint.End, sentence, TextPatternRangeEndpoint.Start);
-        int approximateOffset = prefix.GetText(-1).Length;
-        // Chrome can report a different string from the text used by FindText at a visual
-        // boundary. Keep the phrase from the whole document and use the prefix only to
-        // distinguish occurrences of the same phrase.
-        int index = -1;
-        int nearest = int.MaxValue;
-        for (int i = 0; i < phrases.Length; i++)
-        {
-            int distance = Math.Abs(phrases[i].Offset - approximateOffset);
-            if (phrases[i].Text == sentenceText && distance < nearest)
-            {
-                index = i;
-                nearest = distance;
-            }
-        }
-        int target = index + step;
-        if (index < 0 || target < 0 || target >= phrases.Length) return false;
+        if (sentenceIndex < 0 || Environment.TickCount64 - indexedAt >= 8000)
+            IndexDocument(documentRange);
 
-        string phrase = phrases[target].Text;
-        var next = documentRange.FindText(phrase, step < 0, false);
-        if (phrases.Count(item => item.Text == phrase) > 1)
+        int target = sentenceIndex + step;
+        if (sentenceIndex < 0 || target < 0 || target >= phrases.Length) return false;
+
+        var item = phrases[target];
+        var current = phrases[sentenceIndex];
+        int offset = item.Offset - current.Offset;
+        var next = AdjacentRange(sentence, offset, item.Text.Length);
+        if (next.GetText(-1).Trim() != item.Text)
         {
-            var search = documentRange.Clone();
-            if (step > 0)
-            {
-                search.MoveEndpointByRange(TextPatternRangeEndpoint.Start, sentence, TextPatternRangeEndpoint.Start);
-                search.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, 1);
-            }
+            var found = documentRange.FindText(item.Text, step < 0, false);
+            if (found is not null && phrases.Count(phrase => phrase.Text == item.Text) == 1)
+                next = MatchPhrase(found, item.Text);
             else
-            {
-                search.MoveEndpointByRange(TextPatternRangeEndpoint.End, sentence, TextPatternRangeEndpoint.Start);
-            }
-            next = search.FindText(phrase, step < 0, false);
+                next = null;
+            next ??= ResolveByOffset(documentRange, item.Offset, item.Text, fullText.Length);
         }
-        if (next is not null) next = MatchPhrase(next, phrase);
+
         if (next is null || next.CompareEndpoints(TextPatternRangeEndpoint.Start, sentence,
-                TextPatternRangeEndpoint.Start) * step <= 0) return false;
+                TextPatternRangeEndpoint.Start) * step <= 0)
+        {
+            sentenceIndex = -1;
+            return false;
+        }
         if (remainingSteps == 0)
         {
             previousSentence = sentence;
@@ -153,11 +214,77 @@ internal sealed class ChromeFocus
             originalPercent = scroll?.Current.VerticalScrollPercent ?? -1;
         }
         sentence = next;
-        sentenceText = phrase;
+        sentenceText = item.Text;
+        sentenceIndex = target;
         direction = step;
         remainingSteps = 14;
         settleUntil = 0;
         return true;
+    }
+
+    private void IndexDocument(TextPatternRange documentRange)
+    {
+        fullText = documentRange.GetText(-1);
+        phrases = Split(fullText).ToArray();
+        var prefix = documentRange.Clone();
+        prefix.MoveEndpointByRange(TextPatternRangeEndpoint.End, sentence!, TextPatternRangeEndpoint.Start);
+        int offset = prefix.GetText(-1).Length;
+        sentenceIndex = -1;
+        int nearest = int.MaxValue;
+        for (int i = 0; i < phrases.Length; i++)
+        {
+            int distance = Math.Abs(phrases[i].Offset - offset);
+            if (phrases[i].Text == sentenceText && distance < nearest)
+            {
+                sentenceIndex = i;
+                nearest = distance;
+            }
+        }
+        if (sentenceIndex < 0)
+            sentenceIndex = Array.FindLastIndex(phrases, item => item.Offset <= offset);
+        indexedAt = Environment.TickCount64;
+    }
+
+    private static TextPatternRange AdjacentRange(TextPatternRange current, int offset, int length)
+    {
+        var range = current.Clone();
+        range.MoveEndpointByRange(TextPatternRangeEndpoint.End, current, TextPatternRangeEndpoint.Start);
+        range.Move(TextUnit.Character, offset);
+        range.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, length);
+        return range;
+    }
+
+    private static TextPatternRange? ResolveByOffset(TextPatternRange document, int offset, string phrase, int length)
+    {
+        var start = EndpointAt(document, offset, length);
+        var end = EndpointAt(document, offset + phrase.Length, length);
+        var range = start.Clone();
+        range.MoveEndpointByRange(TextPatternRangeEndpoint.End, end, TextPatternRangeEndpoint.End);
+        return MatchPhrase(range, phrase);
+    }
+
+    private static TextPatternRange EndpointAt(TextPatternRange document, int offset, int length)
+    {
+        int low = 0;
+        int high = length;
+        while (low < high)
+        {
+            int count = low + (high - low) / 2;
+            var prefix = Prefix(document, count);
+            if (prefix.GetText(-1).Length < offset) low = count + 1;
+            else high = count;
+        }
+        var result = Prefix(document, low);
+        result.MoveEndpointByRange(TextPatternRangeEndpoint.Start, result, TextPatternRangeEndpoint.End);
+        return result;
+    }
+
+    private static TextPatternRange Prefix(TextPatternRange document, int count)
+    {
+        var range = document.Clone();
+        range.MoveEndpointByRange(TextPatternRangeEndpoint.End, document, TextPatternRangeEndpoint.Start);
+        if (count > 0) range.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, count);
+        return range;
     }
 
     private static TextPatternRange? MatchPhrase(TextPatternRange range, string phrase)
@@ -184,10 +311,37 @@ internal sealed class ChromeFocus
     internal Rectangle[] Measure(Rectangle viewport)
     {
         if (sentence is null) return [];
-        return sentence.GetBoundingRectangles()
+        viewport = Rectangle.Intersect(viewport, ScreenRectangle(document.Current.BoundingRectangle));
+        var boxes = sentence.GetBoundingRectangles()
             .Select(box => Rectangle.Intersect(ScreenRectangle(box), viewport))
-            .Where(box => box.Width > 1 && box.Height > 1 && ContainsSentenceText(box))
+            .Where(box => box.Width > 1 && box.Height > 1)
             .ToArray();
+        if (ReferenceEquals(measuredSentence, sentence) && boxes.AsSpan().SequenceEqual(measuredBoxes))
+            return measuredFragments;
+        measuredSentence = sentence;
+        measuredBoxes = boxes;
+        var verified = new List<Rectangle>(boxes.Where(ContainsSentenceText));
+        // Chrome may fail the hit test for a style fragment even when its rectangle
+        // belongs to the exact sentence range. Keep adjoining pieces on a verified
+        // visual line, while dropping isolated rectangles from offscreen ranges.
+        for (int index = 0; index < verified.Count; index++)
+        {
+            var anchor = verified[index];
+            foreach (var box in boxes)
+            {
+                if (!verified.Contains(box) && TouchesSameLine(anchor, box))
+                    verified.Add(box);
+            }
+        }
+        measuredFragments = verified.ToArray();
+        return measuredFragments;
+    }
+
+    private static bool TouchesSameLine(Rectangle left, Rectangle right)
+    {
+        int overlap = Math.Min(left.Bottom, right.Bottom) - Math.Max(left.Top, right.Top);
+        return overlap * 2 >= Math.Min(left.Height, right.Height) &&
+            left.Left <= right.Right + 2 && right.Left <= left.Right + 2;
     }
 
     private bool ContainsSentenceText(Rectangle fragment)
@@ -203,8 +357,16 @@ internal sealed class ChromeFocus
 
     internal bool CenterStep(Rectangle viewport, Rectangle[] fragments)
     {
-        if (remainingSteps <= 0 || scroll is null) return false;
-        if (Environment.TickCount64 < settleUntil) return true;
+        if (remainingSteps <= 0) return false;
+        if (scroll is null)
+        {
+            remainingSteps = 0;
+            previousSentence = null;
+            return false;
+        }
+        viewport = Rectangle.Intersect(viewport, ScreenRectangle(scrollElement.Current.BoundingRectangle));
+        if (viewport.IsEmpty) return false;
+        if (Environment.TickCount64 < settleUntil) return false;
         remainingSteps--;
         var state = scroll.Current;
         if (!state.VerticallyScrollable || state.VerticalViewSize is <= 0 or >= 100)
@@ -225,7 +387,6 @@ internal sealed class ChromeFocus
             // A visible UIA range is required before it can provide reliable pixel rectangles.
             // Advance relative to the previous sentence to avoid ScrollIntoView jumping to a page edge.
             offset = direction * viewport.Height * 0.75;
-
         }
 
         double next = Math.Clamp(state.VerticalScrollPercent + 100 * offset / scrollable, 0, 100);
@@ -236,29 +397,45 @@ internal sealed class ChromeFocus
             {
                 sentence = previousSentence;
                 sentenceText = previousSentenceText;
+                sentenceIndex = -1;
                 scroll.SetScrollPercent(ScrollPattern.NoScroll, originalPercent);
             }
             previousSentence = null;
             return fragments.Length == 0;
         }
         scroll.SetScrollPercent(ScrollPattern.NoScroll, next);
-        settleUntil = Environment.TickCount64 + 280;
-        return true;
+        settleUntil = Environment.TickCount64 + 100;
+        return false;
     }
+
+    private static readonly Regex LeadingReferences = new(
+        @"^\s*(?:(?:\[(?:[A-Z]{1,4}[0-9]+|[0-9]{1,3})\]|\uFFFC)\s*)+",
+        RegexOptions.CultureInvariant);
 
     private static IEnumerable<(string Text, int Offset)> Split(string value)
     {
         int start = 0;
         foreach (Match end in SentenceEnd.Matches(value))
         {
-            string sentence = value[start..(end.Index + end.Length)].Trim();
-            if (sentence.Length > 0)
-                yield return (sentence, start + value.AsSpan(start, end.Index + end.Length - start).IndexOf(sentence));
-            start = end.Index + end.Length;
+            int limit = end.Index + end.Length;
+            var item = ReadSentence(value, start, limit);
+            if (item.Text.Length > 0) yield return item;
+            start = limit;
         }
-        string tail = value[start..].Trim();
-        if (tail.Length > 0) yield return (tail, start + value.AsSpan(start).IndexOf(tail));
+        var tail = ReadSentence(value, start, value.Length);
+        if (tail.Text.Length > 0) yield return tail;
     }
+
+    private static (string Text, int Offset) ReadSentence(string value, int start, int end)
+    {
+        string raw = value[start..end];
+        int references = LeadingReferences.Match(raw).Length;
+        string text = raw[references..].Trim();
+        if (references > 0 && text.Length == 1 && "。.!?！？".Contains(text[0]))
+            return ("", start);
+        return (text, start + references + raw.AsSpan(references).IndexOf(text));
+    }
+
 
     private static Rectangle ScreenRectangle(System.Windows.Rect box)
     {

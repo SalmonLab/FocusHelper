@@ -80,10 +80,10 @@ internal sealed class Resident : ApplicationContext
     private readonly nint keyboardHook;
     private WordFocus? word;
     private ChromeFocus? chrome;
+    private bool chromePickPending;
     private nint chromeRoot;
     private Rectangle chromeViewport;
     private Rectangle[] chromeFragments = [];
-    private bool chromePageHasFocus;
     private nint documentRoot;
     private Rectangle lastViewport;
     private (Rectangle?, Rectangle?) lastAnchors;
@@ -159,7 +159,12 @@ internal sealed class Resident : ApplicationContext
                 (pane == root || pane == dimmer.Handle || Native.IsChild(root, pane)))
             {
                 capturedClick = true;
-                dimmer.BeginInvoke(() => OnDocument(() => PickChrome(root, new Point(point.X, point.Y))));
+                chromePickPending = true;
+                dimmer.BeginInvoke(() =>
+                {
+                    try { OnDocument(() => PickChrome(root, new Point(point.X, point.Y))); }
+                    finally { chromePickPending = false; }
+                });
                 return 1;
             }
 
@@ -206,7 +211,7 @@ internal sealed class Resident : ApplicationContext
             Native.GetAsyncKeyState(0x5B) >= 0 && Native.GetAsyncKeyState(0x5C) >= 0)
         {
             nint root = Native.GetForegroundWindow();
-            bool chromeArrows = root == chromeRoot && chromePageHasFocus && chrome?.HasSentence == true;
+            bool chromeArrows = root == chromeRoot && (chromePickPending || chrome?.HasSentence == true);
             bool wordArrows = root == documentRoot && word?.HasSentence == true && Native.DocumentHasKeyboardFocus(word.Pane);
             if (chromeArrows || wordArrows)
             {
@@ -241,10 +246,10 @@ internal sealed class Resident : ApplicationContext
     private void ClearChrome()
     {
         chrome = null;
+        refresh.Interval = 160;
         chromeRoot = 0;
         chromeViewport = Rectangle.Empty;
         chromeFragments = [];
-        chromePageHasFocus = false;
     }
 
     private void RenderChrome(nint root, bool force)
@@ -261,15 +266,14 @@ internal sealed class Resident : ApplicationContext
         {
             chrome = null;
             chromeViewport = Rectangle.Empty;
-            chromePageHasFocus = false;
             dimmer.Hide();
             return;
         }
 
         var viewport = chrome.Viewport;
         var fragments = chrome.Measure(viewport);
-        chromePageHasFocus = chrome.HasSentence && chrome.HasPageKeyboardFocus;
         if (chrome.CenterStep(viewport, fragments)) fragments = [];
+        refresh.Interval = chrome.IsCentering ? 50 : 160;
         if (force || !dimmer.Visible || viewport != chromeViewport || !fragments.AsSpan().SequenceEqual(chromeFragments))
             dimmer.Display(viewport, fragments);
         chromeViewport = viewport;
