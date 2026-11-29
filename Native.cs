@@ -59,9 +59,11 @@ internal static class Native
         return name.ToString();
     }
 
-    internal static bool IsChromeWindow(nint root)
+    internal static bool IsUiaWindow(nint root)
     {
-        if (ClassName(root) != "Chrome_WidgetWin_1") return false;
+        string windowClass = ClassName(root);
+        if (windowClass == "Notepad") return true;
+        if (windowClass != "Chrome_WidgetWin_1") return false;
         GetWindowThreadProcessId(root, out int processId);
         try
         {
@@ -73,6 +75,13 @@ internal static class Native
             return false;
         }
     }
+
+    [DllImport("user32.dll")]
+    private static extern nint SendMessageTimeout(nint window, uint message, nint wParam,
+        nint lParam, uint flags, uint timeout, out nint result);
+
+    internal static bool ScrollEditorLines(nint pane, int lines)
+        => SendMessageTimeout(pane, 0x00B6, 0, lines, 2, 50, out var result) != 0 && result != 0;
 
     internal static List<nint> DocumentPanes(nint root)
     {

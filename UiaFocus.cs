@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 using System.Windows.Automation;
 using System.Windows.Automation.Text;
 
-internal sealed class ChromeFocus
+internal sealed class UiaFocus
 {
     private static readonly Regex SentenceEnd = new("""[。！？؟]+[」』】”’"）)]*|[.!?]+[」』】”’"）)]*(?=\s|$)|\r\n?|\n""",
         RegexOptions.CultureInvariant);
@@ -11,6 +11,7 @@ internal sealed class ChromeFocus
         new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
         new PropertyCondition(AutomationElement.IsTextPatternAvailableProperty, true));
     private readonly AutomationElement mainDocument;
+    private readonly nint editorPane;
     private AutomationElement document;
     private AutomationElement scrollElement;
     private TextPattern text;
@@ -32,20 +33,28 @@ internal sealed class ChromeFocus
     private Rectangle[] measuredFragments = [];
     internal bool IsCentering => remainingSteps > 0;
 
-    private ChromeFocus(AutomationElement document, TextPattern text)
+    private UiaFocus(AutomationElement document, TextPattern text, nint editorPane)
     {
         mainDocument = this.document = scrollElement = document;
         this.text = text;
+        this.editorPane = editorPane;
     }
 
-    internal static ChromeFocus? Connect(nint root)
+    internal static UiaFocus? Connect(nint root)
     {
-        var element = AutomationElement.FromHandle(root).FindFirst(TreeScope.Descendants, VisibleDocument);
+        var source = AutomationElement.FromHandle(root);
+        var element = Native.ClassName(root) == "Notepad"
+            ? source.FindFirst(TreeScope.Descendants, new AndCondition(VisibleDocument,
+                new PropertyCondition(AutomationElement.ClassNameProperty, "RichEditD2DPT")))
+            : source.FindFirst(TreeScope.Descendants, VisibleDocument);
         if (element is null || !element.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) return null;
-        return new ChromeFocus(element, (TextPattern)pattern);
+        var pane = Native.ClassName(root) == "Notepad" ? (nint)element.Current.NativeWindowHandle : 0;
+        if (pane != 0 && !Native.IsChild(root, pane)) return null;
+        return new UiaFocus(element, (TextPattern)pattern, pane);
     }
 
     internal bool HasSentence => sentence is not null;
+    internal bool CanMove => HasSentence && (editorPane == 0 || Native.DocumentHasKeyboardFocus(editorPane));
     internal Rectangle Viewport => mainDocument.Current.IsOffscreen
         ? Rectangle.Empty : ScreenRectangle(mainDocument.Current.BoundingRectangle);
     internal bool Pick(Point point)
@@ -132,7 +141,7 @@ internal sealed class ChromeFocus
         yield return document;
     }
 
-    private static TextPatternRange? FindAtPoint(TextPatternRange scope, TextPatternRange hit, Point point,
+    private TextPatternRange? FindAtPoint(TextPatternRange scope, TextPatternRange hit, Point point,
         out string? selectedText)
     {
         var phrases = Split(scope.GetText(-1)).ToArray();
@@ -358,6 +367,11 @@ internal sealed class ChromeFocus
     internal bool CenterStep(Rectangle viewport, Rectangle[] fragments)
     {
         if (remainingSteps <= 0) return false;
+        if (editorPane != 0)
+        {
+            CenterEditor(viewport, fragments);
+            return false;
+        }
         if (scroll is null)
         {
             remainingSteps = 0;
@@ -408,11 +422,36 @@ internal sealed class ChromeFocus
         return false;
     }
 
+    private void CenterEditor(Rectangle viewport, Rectangle[] fragments)
+    {
+        if (Environment.TickCount64 < settleUntil) return;
+        remainingSteps--;
+        if (fragments.Length == 0)
+        {
+            sentence!.ScrollIntoView(direction > 0);
+            settleUntil = Environment.TickCount64 + 30;
+            return;
+        }
+
+        var top = fragments.Min(box => box.Top);
+        var bottom = fragments.Max(box => box.Bottom);
+        var lineHeight = fragments.Max(box => box.Height);
+        double offset = (top + bottom - viewport.Top - viewport.Bottom) / 2.0;
+        var lines = (int)Math.Round(offset / lineHeight);
+        if (lines == 0 || remainingSteps == 0 ||
+            !Native.ScrollEditorLines(editorPane, lines))
+        {
+            remainingSteps = 0;
+            return;
+        }
+        settleUntil = Environment.TickCount64 + 30;
+    }
+
     private static readonly Regex LeadingReferences = new(
         @"^\s*(?:(?:\[(?:[A-Z]{1,4}[0-9]+|[0-9]{1,3})\]|\uFFFC)\s*)+",
         RegexOptions.CultureInvariant);
 
-    private static IEnumerable<(string Text, int Offset)> Split(string value)
+    private IEnumerable<(string Text, int Offset)> Split(string value)
     {
         int start = 0;
         foreach (Match end in SentenceEnd.Matches(value))
@@ -426,10 +465,10 @@ internal sealed class ChromeFocus
         if (tail.Text.Length > 0) yield return tail;
     }
 
-    private static (string Text, int Offset) ReadSentence(string value, int start, int end)
+    private (string Text, int Offset) ReadSentence(string value, int start, int end)
     {
         string raw = value[start..end];
-        int references = LeadingReferences.Match(raw).Length;
+        int references = editorPane == 0 ? LeadingReferences.Match(raw).Length : 0;
         string text = raw[references..].Trim();
         if (references > 0 && text.Length == 1 && "。.!?！？".Contains(text[0]))
             return ("", start);

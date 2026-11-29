@@ -79,11 +79,11 @@ internal sealed class Resident : ApplicationContext
     private readonly nint mouseHook;
     private readonly nint keyboardHook;
     private WordFocus? word;
-    private ChromeFocus? chrome;
-    private bool chromePickPending;
-    private nint chromeRoot;
-    private Rectangle chromeViewport;
-    private Rectangle[] chromeFragments = [];
+    private UiaFocus? uia;
+    private bool uiaPickPending;
+    private nint uiaRoot;
+    private Rectangle uiaViewport;
+    private Rectangle[] uiaFragments = [];
     private nint documentRoot;
     private Rectangle lastViewport;
     private (Rectangle?, Rectangle?) lastAnchors;
@@ -117,7 +117,7 @@ internal sealed class Resident : ApplicationContext
     {
         enabled = !enabled;
         word = null;
-        ClearChrome();
+        ClearUia();
         dimmer.Hide();
         if (enabled)
         {
@@ -136,7 +136,7 @@ internal sealed class Resident : ApplicationContext
     {
         tray.Icon = enabled ? SystemIcons.Information : SystemIcons.Application;
         tray.Text = !enabled ? "FocusHelper：オフ"
-            : word?.HasSentence == true || chrome?.HasSentence == true ? "FocusHelper：文にフォーカス中"
+            : word?.HasSentence == true || uia?.HasSentence == true ? "FocusHelper：文にフォーカス中"
             : "FocusHelper：本文をクリックしてください";
         toggleItem.Text = enabled ? "オフにする (Ctrl+Alt+F)" : "オンにする (Ctrl+Alt+F)";
     }
@@ -155,15 +155,15 @@ internal sealed class Resident : ApplicationContext
             var point = Marshal.PtrToStructure<Native.ScreenPoint>(data);
             nint root = Native.GetForegroundWindow();
             nint pane = Native.WindowFromPoint(point);
-            if (root == chromeRoot && chromeViewport.Contains(point.X, point.Y) &&
+            if (root == uiaRoot && uiaViewport.Contains(point.X, point.Y) &&
                 (pane == root || pane == dimmer.Handle || Native.IsChild(root, pane)))
             {
                 capturedClick = true;
-                chromePickPending = true;
+                uiaPickPending = true;
                 dimmer.BeginInvoke(() =>
                 {
-                    try { OnDocument(() => PickChrome(root, new Point(point.X, point.Y))); }
-                    finally { chromePickPending = false; }
+                    try { OnDocument(() => PickUia(root, new Point(point.X, point.Y))); }
+                    finally { uiaPickPending = false; }
                 });
                 return 1;
             }
@@ -198,7 +198,7 @@ internal sealed class Resident : ApplicationContext
         }
 
         if (key == 0x1B && message == 0x0100 &&
-            (Native.GetForegroundWindow() == chromeRoot || Native.ClassName(Native.GetForegroundWindow()) == "OpusApp"))
+            (Native.GetForegroundWindow() == uiaRoot || Native.ClassName(Native.GetForegroundWindow()) == "OpusApp"))
         {
             if (enabled && capturedKeys.Add(key))
                 dimmer.BeginInvoke(() => { if (enabled) Toggle(); });
@@ -211,9 +211,9 @@ internal sealed class Resident : ApplicationContext
             Native.GetAsyncKeyState(0x5B) >= 0 && Native.GetAsyncKeyState(0x5C) >= 0)
         {
             nint root = Native.GetForegroundWindow();
-            bool chromeArrows = root == chromeRoot && (chromePickPending || chrome?.HasSentence == true);
+            bool uiaArrows = root == uiaRoot && (uiaPickPending || uia?.CanMove == true);
             bool wordArrows = root == documentRoot && word?.HasSentence == true && Native.DocumentHasKeyboardFocus(word.Pane);
-            if (chromeArrows || wordArrows)
+            if (uiaArrows || wordArrows)
             {
                 capturedKeys.Add(key);
                 dimmer.BeginInvoke(() => OnDocument(() => Move(root, key == 0x26 ? -1 : 1)));
@@ -224,60 +224,60 @@ internal sealed class Resident : ApplicationContext
         return Native.CallNextHookEx(keyboardHook, code, message, data);
     }
 
-    private static bool IsSupportedWindow(nint root) => Native.ClassName(root) == "OpusApp" || Native.IsChromeWindow(root);
+    private static bool IsSupportedWindow(nint root) => Native.ClassName(root) == "OpusApp" || Native.IsUiaWindow(root);
 
     private void Move(nint root, int step)
     {
         if (!enabled || root != Native.GetForegroundWindow()) return;
-        if (root == chromeRoot) chrome?.Move(step);
+        if (root == uiaRoot) uia?.Move(step);
         else if (root == documentRoot && word is { } current)
             current.Move(step, Native.ClientBounds(current.Pane));
         Render(force: true);
     }
 
-    private void PickChrome(nint root, Point point)
+    private void PickUia(nint root, Point point)
     {
-        if (!enabled || root != Native.GetForegroundWindow() || root != chromeRoot || chrome is null) return;
-        if (!chrome.Pick(point)) return;
+        if (!enabled || root != Native.GetForegroundWindow() || root != uiaRoot || uia is null) return;
+        if (!uia.Pick(point)) return;
         SetStatus();
         Render(force: true);
     }
 
-    private void ClearChrome()
+    private void ClearUia()
     {
-        chrome = null;
+        uia = null;
         refresh.Interval = 160;
-        chromeRoot = 0;
-        chromeViewport = Rectangle.Empty;
-        chromeFragments = [];
+        uiaRoot = 0;
+        uiaViewport = Rectangle.Empty;
+        uiaFragments = [];
     }
 
-    private void RenderChrome(nint root, bool force)
+    private void RenderUia(nint root, bool force)
     {
-        if (root != chromeRoot)
+        if (root != uiaRoot)
         {
-            ClearChrome();
-            chromeRoot = root;
+            ClearUia();
+            uiaRoot = root;
             force = true;
         }
 
-        chrome ??= ChromeFocus.Connect(root);
-        if (chrome is null || chrome.Viewport.IsEmpty)
+        uia ??= UiaFocus.Connect(root);
+        if (uia is null || uia.Viewport.IsEmpty)
         {
-            chrome = null;
-            chromeViewport = Rectangle.Empty;
+            uia = null;
+            uiaViewport = Rectangle.Empty;
             dimmer.Hide();
             return;
         }
 
-        var viewport = chrome.Viewport;
-        var fragments = chrome.Measure(viewport);
-        if (chrome.CenterStep(viewport, fragments)) fragments = [];
-        refresh.Interval = chrome.IsCentering ? 15 : 160;
-        if (force || !dimmer.Visible || viewport != chromeViewport || !fragments.AsSpan().SequenceEqual(chromeFragments))
+        var viewport = uia.Viewport;
+        var fragments = uia.Measure(viewport);
+        if (uia.CenterStep(viewport, fragments)) fragments = [];
+        refresh.Interval = uia.IsCentering ? 15 : 160;
+        if (force || !dimmer.Visible || viewport != uiaViewport || !fragments.AsSpan().SequenceEqual(uiaFragments))
             dimmer.Display(viewport, fragments);
-        chromeViewport = viewport;
-        chromeFragments = fragments;
+        uiaViewport = viewport;
+        uiaFragments = fragments;
     }
 
     private void Pick(nint root, nint pane, Point point)
@@ -298,14 +298,14 @@ internal sealed class Resident : ApplicationContext
     {
         if (!enabled) return;
         var root = Native.GetForegroundWindow();
-        if ((root != 0 && root == chromeRoot) || Native.IsChromeWindow(root))
+        if ((root != 0 && root == uiaRoot) || Native.IsUiaWindow(root))
         {
-            RenderChrome(root, force);
+            RenderUia(root, force);
             return;
         }
-        if (chromeRoot != 0)
+        if (uiaRoot != 0)
         {
-            ClearChrome();
+            ClearUia();
             dimmer.Hide();
         }
         if (word is not { HasSentence: true } current)
@@ -354,7 +354,7 @@ internal sealed class Resident : ApplicationContext
         {
             System.Diagnostics.Debug.WriteLine(error);
             word = null;
-            ClearChrome();
+            ClearUia();
             dimmer.Hide();
             SetStatus();
         }
