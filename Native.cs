@@ -59,20 +59,39 @@ internal static class Native
         return name.ToString();
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(nint window, StringBuilder text, int capacity);
+
+    internal static string WindowTitle(nint window)
+    {
+        var text = new StringBuilder(512);
+        GetWindowText(window, text, text.Capacity);
+        return text.ToString();
+    }
+
+    internal static bool IsCodeWindow(nint root) =>
+        string.Equals(ChromiumProcessName(root), "Code", StringComparison.OrdinalIgnoreCase);
+
     internal static bool IsUiaWindow(nint root)
     {
-        string windowClass = ClassName(root);
-        if (windowClass == "Notepad") return true;
-        if (windowClass != "Chrome_WidgetWin_1") return false;
+        if (ClassName(root) == "Notepad") return true;
+        var process = ChromiumProcessName(root);
+        return string.Equals(process, "chrome", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(process, "Code", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? ChromiumProcessName(nint root)
+    {
+        if (ClassName(root) != "Chrome_WidgetWin_1") return null;
         GetWindowThreadProcessId(root, out int processId);
         try
         {
             using var process = System.Diagnostics.Process.GetProcessById(processId);
-            return process.ProcessName.Equals("chrome", StringComparison.OrdinalIgnoreCase);
+            return process.ProcessName;
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException)
         {
-            return false;
+            return null;
         }
     }
 
@@ -82,6 +101,16 @@ internal static class Native
 
     internal static bool ScrollEditorLines(nint pane, int lines)
         => SendMessageTimeout(pane, 0x00B6, 0, lines, 2, 50, out var result) != 0 && result != 0;
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(nint window, uint message, nint wParam, nint lParam);
+
+    internal static bool ScrollCodeWindow(nint root, Point point, int wheel)
+    {
+        if (GetForegroundWindow() != root) return false;
+        int position = (point.Y << 16) | (ushort)point.X;
+        return PostMessage(root, 0x020A, Math.Clamp(wheel, short.MinValue, short.MaxValue) << 16, position);
+    }
 
     internal static List<nint> DocumentPanes(nint root)
     {

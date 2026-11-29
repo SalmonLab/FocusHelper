@@ -80,6 +80,14 @@ internal sealed class Resident : ApplicationContext
     private readonly nint keyboardHook;
     private WordFocus? word;
     private UiaFocus? uia;
+    private CodeFocus? codeEditor;
+    private bool codeWindow;
+    private int codeRequest;
+    private bool codeBusy;
+    private bool codeHasSentence;
+    private string? codeTitle;
+    private long codeConnectAfter;
+    private readonly Queue<int> codeMoves = new();
     private bool uiaPickPending;
     private nint uiaRoot;
     private Rectangle uiaViewport;
@@ -127,7 +135,9 @@ internal sealed class Resident : ApplicationContext
         else refresh.Stop();
         SetStatus();
         tray.ShowBalloonTip(2000, "FocusHelper",
-            enabled ? "オンになりました。本文をクリックして文を選んでください。"
+            enabled && codeWindow && codeEditor is null
+                ? "VS Code の本文を読み取れません。読み上げモード、Edit Context、Windows の OCR 言語を確認してください。"
+                : enabled ? "オンになりました。本文をクリックして文を選んでください。"
                 : "オフになりました。",
             ToolTipIcon.None);
     }
@@ -136,7 +146,7 @@ internal sealed class Resident : ApplicationContext
     {
         tray.Icon = enabled ? SystemIcons.Information : SystemIcons.Application;
         tray.Text = !enabled ? "FocusHelper：オフ"
-            : word?.HasSentence == true || uia?.HasSentence == true ? "FocusHelper：文にフォーカス中"
+            : word?.HasSentence == true || uia?.HasSentence == true || codeHasSentence ? "FocusHelper：文にフォーカス中"
             : "FocusHelper：本文をクリックしてください";
         toggleItem.Text = enabled ? "オフにする (Ctrl+Alt+F)" : "オンにする (Ctrl+Alt+F)";
     }
@@ -149,6 +159,10 @@ internal sealed class Resident : ApplicationContext
             capturedClick = false;
             return 1;
         }
+
+        if (enabled && codeWindow && message is 0x020A or 0x020E &&
+            Native.GetForegroundWindow() == uiaRoot)
+            dimmer.BeginInvoke(() => ResetCodeSelection(redraw: true));
 
         if (enabled && message == 0x0201)
         {
@@ -167,6 +181,9 @@ internal sealed class Resident : ApplicationContext
                 });
                 return 1;
             }
+
+            if (codeWindow && root == uiaRoot)
+                dimmer.BeginInvoke(() => ResetCodeSelection(redraw: true));
 
             if (Native.ClassName(root) == "OpusApp" && Native.ClassName(pane) == "_WwG" && Native.IsChild(root, pane))
             {
@@ -187,6 +204,9 @@ internal sealed class Resident : ApplicationContext
         if (message is 0x0100 or 0x0104)
         {
             if (capturedKeys.Contains(key) && key is 0x46 or 0x1B) return 1;
+            if (enabled && codeWindow && Native.GetForegroundWindow() == uiaRoot &&
+                (key == 0x09 || key == 0x50 && Native.GetAsyncKeyState(0x11) < 0))
+                dimmer.BeginInvoke(() => ResetCodeSelection(redraw: true));
             if (key == 0x46 && Native.GetAsyncKeyState(0x11) < 0 &&
                 Native.GetAsyncKeyState(0x12) < 0 && Native.GetAsyncKeyState(0x10) >= 0 &&
                 IsSupportedWindow(Native.GetForegroundWindow()))
@@ -211,7 +231,7 @@ internal sealed class Resident : ApplicationContext
             Native.GetAsyncKeyState(0x5B) >= 0 && Native.GetAsyncKeyState(0x5C) >= 0)
         {
             nint root = Native.GetForegroundWindow();
-            bool uiaArrows = root == uiaRoot && (uiaPickPending || uia?.CanMove == true);
+            bool uiaArrows = root == uiaRoot && (codeWindow ? codeHasSentence : uiaPickPending || uia?.CanMove == true);
             bool wordArrows = root == documentRoot && word?.HasSentence == true && Native.DocumentHasKeyboardFocus(word.Pane);
             if (uiaArrows || wordArrows)
             {
@@ -229,6 +249,15 @@ internal sealed class Resident : ApplicationContext
     private void Move(nint root, int step)
     {
         if (!enabled || root != Native.GetForegroundWindow()) return;
+        if (root == uiaRoot && codeEditor is { } editor)
+        {
+            if (codeBusy)
+            {
+                if (codeMoves.Count < 8) codeMoves.Enqueue(step);
+            }
+            else RunCodeOperation(root, current => editor.MoveAsync(step, current));
+            return;
+        }
         if (root == uiaRoot) uia?.Move(step);
         else if (root == documentRoot && word is { } current)
             current.Move(step, Native.ClientBounds(current.Pane));
@@ -237,15 +266,70 @@ internal sealed class Resident : ApplicationContext
 
     private void PickUia(nint root, Point point)
     {
-        if (!enabled || root != Native.GetForegroundWindow() || root != uiaRoot || uia is null) return;
-        if (!uia.Pick(point)) return;
+        if (!enabled || root != Native.GetForegroundWindow() || root != uiaRoot) return;
+        if (codeEditor is { } editor)
+        {
+            ResetCodeSelection(redraw: false);
+            RunCodeOperation(root, async current => await editor.PickAsync(point, current));
+            return;
+        }
+        if (uia?.Pick(point) != true) return;
         SetStatus();
         Render(force: true);
+    }
+
+    private async void RunCodeOperation(nint root, Func<Func<bool>, Task<Rectangle[]?>> operation)
+    {
+        if (codeBusy) return;
+        codeBusy = true;
+        int request = ++codeRequest;
+        bool IsCurrent() => enabled && request == codeRequest && root == Native.GetForegroundWindow();
+        try
+        {
+            var fragments = await operation(IsCurrent);
+            if (!IsCurrent() || fragments is null) return;
+            codeHasSentence = fragments.Length > 0;
+            uiaFragments = fragments;
+            Render(force: true);
+            SetStatus();
+        }
+        catch (Exception error) when (error is COMException or ArgumentException or InvalidOperationException or ElementNotAvailableException)
+        {
+            System.Diagnostics.Debug.WriteLine(error);
+        }
+        finally
+        {
+            if (request == codeRequest)
+            {
+                codeBusy = false;
+                if (IsCurrent() && codeHasSentence && codeMoves.TryDequeue(out int next))
+                    Move(root, next);
+            }
+        }
+    }
+
+    private void ResetCodeSelection(bool redraw)
+    {
+        codeRequest++;
+        codeBusy = false;
+        codeHasSentence = false;
+        codeMoves.Clear();
+        uiaFragments = [];
+        if (redraw && enabled && codeWindow && Native.GetForegroundWindow() == uiaRoot && !uiaViewport.IsEmpty)
+        {
+            dimmer.Display(uiaViewport, []);
+            SetStatus();
+        }
     }
 
     private void ClearUia()
     {
         uia = null;
+        codeEditor = null;
+        codeWindow = false;
+        codeTitle = null;
+        codeConnectAfter = 0;
+        ResetCodeSelection(redraw: false);
         refresh.Interval = 160;
         uiaRoot = 0;
         uiaViewport = Rectangle.Empty;
@@ -258,9 +342,42 @@ internal sealed class Resident : ApplicationContext
         {
             ClearUia();
             uiaRoot = root;
+            codeWindow = Native.IsCodeWindow(root);
             force = true;
         }
 
+        if (codeWindow)
+        {
+            var title = Native.WindowTitle(root);
+            if (codeTitle != title)
+            {
+                codeTitle = title;
+                codeConnectAfter = 0;
+                codeEditor = null;
+                ResetCodeSelection(redraw: true);
+            }
+            if (codeEditor is null && Environment.TickCount64 >= codeConnectAfter)
+            {
+                codeEditor = CodeFocus.Connect(root);
+                codeConnectAfter = Environment.TickCount64 + 1500;
+            }
+            var editorViewport = codeEditor?.Viewport ?? Rectangle.Empty;
+            if (editorViewport.IsEmpty)
+            {
+                codeEditor = null;
+                uiaViewport = Rectangle.Empty;
+                dimmer.Hide();
+                return;
+            }
+            if (editorViewport != uiaViewport)
+            {
+                ResetCodeSelection(redraw: false);
+            }
+            if (force || !dimmer.Visible || editorViewport != uiaViewport)
+                dimmer.Display(editorViewport, uiaFragments);
+            uiaViewport = editorViewport;
+            return;
+        }
         uia ??= UiaFocus.Connect(root);
         if (uia is null || uia.Viewport.IsEmpty)
         {

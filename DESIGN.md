@@ -13,7 +13,7 @@
 ## ビルドと起動
 
 - 開発には .NET 8 SDK、実行には .NET 8 Desktop Runtime とデスクトップ版 Word を使用する。通常のユーザー権限で実行する。
-- `dotnet publish -c Release --no-self-contained` を実行し、`bin/Release/net8.0-windows/publish/FocusHelper.exe` を起動する。別の場所へ移す場合は publish フォルダー一式を移す。
+- `dotnet publish -c Release --no-self-contained` を実行し、`bin/Release/net8.0-windows10.0.19041.0/publish/FocusHelper.exe` を起動する。別の場所へ移す場合は publish フォルダー一式を移す。
 - Word を前面にして Ctrl+Alt+F を押すと、文書表示領域が暗くなる。本文をクリックして文を選ぶ。Esc または Ctrl+Alt+F でオフにし、通知領域メニューの「終了」で常駐を終了する。
 
 ## Windows 実機での確認
@@ -57,3 +57,10 @@ Word の初回は 228.0 ms。Chrome は同じページで同じ2文を往復し�
 - Windows 11 メモ帳の本文を Ctrl+Alt+F で暗くし、クリックした文を強調する。上下キーで前後の文を縦中央へ移し、Esc で解除する。フォーカス操作では本文の選択や挿入位置を変更しない。
 - RichEdit の UI Automation TextPattern から文のテキストと座標を取得し、文を選択せずに表示位置だけをスクロールする。
 - Windows 実機で、40番目の文のクリックと上下キーでの往復、中央から約3 pxの表示、挿入位置の維持、Esc での暗幕解除を確認した。日本語の6行に折り返された文でも、文頭から文末までの強調と、同じ行の前後の文が暗いままであることを確認した。
+
+## VS Code で使う
+
+- VS Code の本文を同じ常駐アプリから操作できる。VS Code の設定で `editor.accessibilitySupport` を `on`、`editor.editContext` を `false` にする。Windows のユーザー言語で OCR が利用できる構成が必要。設定はワークスペース単位でも指定でき、FocusHelper からの設定変更は行わない。
+- 本文を前面にして Ctrl+Alt+F を押し、クリックで一文を選ぶ。上下キーは前後の文を中央に寄せ、Esc は暗幕を解除する。手動スクロールやファイル切り替え後は、読みたい文をクリックして選び直す。
+- 本文は UI Automation から取得し、表示座標の対応付けに Windows OCR を使う。画面や本文は処理中だけメモリ内で扱う。確実に本文と対応付けられない場合、強調範囲を作らない。かなり長い行、読み上げ範囲外の文、複数の編集ペインや特殊な表示は未検証。
+- Windows 実機で日本語の8行に折り返された文全体、左右に接する他の文の暗転、上下キーによる中央移動と段落をまたぐ往復、挿入位置の維持、手動スクロール時の強調解除を確認した。標準設定でテキスト範囲が得られない場合、暗幕は表示しない。
