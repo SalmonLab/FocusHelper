@@ -273,7 +273,7 @@ internal sealed class Resident : ApplicationContext
         var viewport = chrome.Viewport;
         var fragments = chrome.Measure(viewport);
         if (chrome.CenterStep(viewport, fragments)) fragments = [];
-        refresh.Interval = chrome.IsCentering ? 50 : 160;
+        refresh.Interval = chrome.IsCentering ? 15 : 160;
         if (force || !dimmer.Visible || viewport != chromeViewport || !fragments.AsSpan().SequenceEqual(chromeFragments))
             dimmer.Display(viewport, fragments);
         chromeViewport = viewport;
