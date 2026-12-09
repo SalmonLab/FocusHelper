@@ -340,11 +340,9 @@ internal sealed class Resident : ApplicationContext
             {
                 scrolled = true;
                 MarkWordScroll(root);
-            }) && scrolled)
+            }))
             {
-                ClearWordScroll();
-                Render(force: true, afterWordScroll: true);
-                return;
+                if (scrolled) ClearWordScroll();
             }
         }
         Render(force: true);
@@ -496,12 +494,12 @@ internal sealed class Resident : ApplicationContext
         if (!word.Pick(point)) return;
         wordDirection = 1;
         StopWordAnimation();
-        SetStatus();
         Render(force: true);
+        SetStatus();
     }
 
-    private void QueueWordPreload(WordFocus current, bool afterScroll = false) =>
-        current.PreloadNeighbors(documentRoot, wordDirection, autoScroll, afterScroll, publish => dimmer.BeginInvoke(() =>
+    private void QueueWordPreload(WordFocus current) =>
+        current.PreloadNeighbors(documentRoot, wordDirection, autoScroll, publish => dimmer.BeginInvoke(() =>
         {
             if (enabled && word == current && documentRoot == Native.GetForegroundWindow()) publish();
         }));
@@ -531,7 +529,7 @@ internal sealed class Resident : ApplicationContext
         refresh.Interval = 160;
     }
 
-    private void Render(bool force = false, bool afterWordScroll = false)
+    private void Render(bool force = false)
     {
         if (!enabled) return;
         var root = Native.GetForegroundWindow();
@@ -582,7 +580,8 @@ internal sealed class Resident : ApplicationContext
 
         if (Environment.TickCount64 < wordScrollUntil ||
             !force && wordScrollUntil == 0 && current.FrameIsCurrent(viewport, dimmer.Visible)) return;
-        var anchors = current.Anchors();
+        var selection = current.ReadSelectionGeometry();
+        var anchors = current.Anchors(selection);
         if (wordScrollUntil != 0)
         {
             var sample = (viewport, anchors);
@@ -597,13 +596,13 @@ internal sealed class Resident : ApplicationContext
         if (!force && viewport == lastViewport && anchors == lastAnchors && anchors != (null, null) && dimmer.Visible)
             return;
 
-        var fragments = current.Measure(anchors);
+        var fragments = current.Measure(selection, anchors);
         if (root != Native.GetForegroundWindow())
         {
             dimmer.Hide();
             return;
         }
-        if (viewport != Native.ClientBounds(current.Pane) || anchors != current.Anchors())
+        if (viewport != Native.ClientBounds(current.Pane) || anchors != current.Anchors(current.ReadSelectionGeometry()))
         {
             MarkWordScroll(root);
             return;
@@ -611,7 +610,7 @@ internal sealed class Resident : ApplicationContext
 
         current.RememberFrame(viewport, anchors, fragments);
         DisplayWordFrame(viewport, anchors, fragments);
-        QueueWordPreload(current, afterWordScroll);
+        QueueWordPreload(current);
     }
 
     private void DisplayWordFrame(Rectangle viewport, (Rectangle?, Rectangle?) anchors, Rectangle[] fragments)
@@ -679,11 +678,11 @@ internal sealed class Resident : ApplicationContext
         if (motion.Word.FinishOwnScroll(viewport, motion.Position) is { } frame)
         {
             DisplayWordFrame(viewport, frame.Anchors, frame.Fragments);
-            QueueWordPreload(motion.Word, afterScroll: true);
+            QueueWordPreload(motion.Word);
             return;
         }
         if (!motion.HighlightVisible) motion.Word.ShowIfStillOutside(viewport, Math.Sign(plan.To - plan.From));
-        Render(force: true, afterWordScroll: true);
+        Render(force: true);
     }
 
     private void StopWordAnimation(bool keepPrepared = false)

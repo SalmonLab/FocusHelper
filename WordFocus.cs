@@ -1,15 +1,17 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 
 internal sealed class WordFocus(nint pane) : IDisposable
 {
     private const int WdWithinTable = 12;
     private const int RetainedSentences = 64;
-    private const int Ahead = 3;
-    private const int Behind = 2;
+    private const int Ahead = 2;
+    private const int Behind = 1;
+    private static readonly ParameterModifier[] GetPointByRef = [PointParameters()];
 
-    private readonly dynamic window = Native.WordWindow(pane);
+    private readonly object window = Native.WordWindow(pane);
     private readonly (nint Vertical, nint Horizontal) scrollbars = Native.WordScrollbars(pane);
-    private dynamic? sentence;
+    private object? sentence;
     private WordRange? selected;
     private Frame? measured;
     private readonly Dictionary<WordRange, PreparedSentence> prepared = [];
@@ -21,7 +23,8 @@ internal sealed class WordFocus(nint pane) : IDisposable
     private bool disposed;
 
     private readonly record struct WordRange(int Start, int End);
-    private sealed record PrefetchRequest(WordRange Origin, Frame Frame, nint Root, int Direction, int Ahead, int Behind,
+    internal readonly record struct SelectionGeometry(object Document, int Start, int End);
+    private sealed record PrefetchRequest(WordRange Origin, Frame Frame, nint Root, int Direction,
         bool AutoScroll, int Version, Action<Action> Post);
     private sealed class PreparedSentence(WordRange range, bool nearTable, Frame frame)
     {
@@ -72,8 +75,8 @@ internal sealed class WordFocus(nint pane) : IDisposable
     internal nint Pane { get; } = pane;
     internal bool HasSentence => selected is not null;
 
-    private dynamic? Sentence => sentence ??= selected is { } range
-        ? window.Document.Range(range.Start, range.End) : null;
+    private object? Sentence => sentence ??= selected is { } range
+        ? GetRange(Get<object>(window, "Document"), range.Start, range.End) : null;
 
     internal Layout? ReadLayout(Rectangle viewport) =>
         Native.ScrollbarPosition(scrollbars.Vertical) is { } vertical
@@ -172,50 +175,50 @@ internal sealed class WordFocus(nint pane) : IDisposable
     }
 
     internal Rectangle[] TryMeasureLine(int lineHeight, Rectangle viewport) =>
-        Sentence is { } range && TryPoint((object)range) is Rectangle box &&
+        Sentence is { } range && TryPoint(range) is Rectangle box &&
         box.Height <= lineHeight + 2 && box.IntersectsWith(viewport) ? [box] : [];
 
     internal void ShowIfStillOutside(Rectangle viewport, int direction)
     {
         if (Sentence is { } range &&
-            (TryPoint((object)range) is not Rectangle box || !box.IntersectsWith(viewport)))
-            window.ScrollIntoView(range, direction < 0);
+            (TryPoint(range) is not Rectangle box || !box.IntersectsWith(viewport)))
+            Call(window, "ScrollIntoView", range, direction < 0);
     }
 
     internal bool Pick(Point point)
     {
-        dynamic hit = window.RangeFromPoint(point.X, point.Y);
+        object? hit = Call(window, "RangeFromPoint", point.X, point.Y);
         if (hit is null) return false;
         try
         {
-            if ((int)hit.StoryType != 1) return false; // wdMainTextStory
-            dynamic candidate = hit.Duplicate;
-            candidate.Collapse(1); // wdCollapseStart
-            candidate.Expand(3); // wdSentence
-            if (!Trim(candidate)) return false;
-            Select(candidate);
-            return true;
+            if (Get<int>(hit, "StoryType") != 1) return false; // wdMainTextStory
         }
-        catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
+        catch (COMException error) when (error.HResult is unchecked((int)0x80020006) or unchecked((int)0x80020003))
         {
             return false; // RangeFromPoint can return a Shape.
         }
+        catch (MissingMemberException)
+        {
+            return false;
+        }
+        Call(hit, "Collapse", 1); // wdCollapseStart
+        Call(hit, "Expand", 3); // wdSentence
+        if (Trim(hit, Offsets(hit)) is not { } bounds) return false;
+        Select(hit, bounds);
+        return true;
     }
 
     internal bool Move(int direction, Rectangle viewport, bool autoScroll, Action onScroll)
     {
         if (Sentence is not { } current) return false;
-        dynamic document = current.Document;
-        int currentStart = current.Start;
-        int currentEnd = current.End;
-        dynamic? candidate = FindAdjacent((object)document, (int)document.Content.End, currentStart, currentEnd, direction);
-        if (candidate is null || !autoScroll && !Measure((object)candidate).Any(box => box.IntersectsWith(viewport)))
+        object document = Get<object>(current, "Document");
+        if (FindAdjacent(document, DocumentEnd(document), Offsets(current), direction) is not { } next ||
+            !autoScroll && !MeasureRange(document, next.Bounds, RangeAnchors(document, next.Bounds)).Any(viewport.IntersectsWith))
             return false;
 
-        object previous = current;
-        bool nearTable = autoScroll && (IsNearTable((object)current) || IsNearTable((object)candidate));
-        Select(candidate);
-        if (nearTable) RevealAtEdge(previous, direction, viewport, onScroll);
+        bool nearTable = autoScroll && (IsNearTable(current) || IsNearTable(next.Range));
+        Select(next.Range, next.Bounds);
+        if (nearTable) RevealAtEdge(current, direction, viewport, onScroll);
         else if (autoScroll) Center(viewport, onScroll);
         return true;
     }
@@ -227,38 +230,37 @@ internal sealed class WordFocus(nint pane) : IDisposable
             foreach (var entry in paragraphsChecked)
                 if (entry.Range.Start <= sentence.Start && sentence.End <= entry.Range.End) return entry.NearTable;
 
-        dynamic range = rangeObject;
-        if ((bool)range.Information[WdWithinTable]) return true;
+        if (Get<bool>(rangeObject, "Information", WdWithinTable)) return true;
 
-        dynamic paragraphs = range.Paragraphs;
-        dynamic first = paragraphs.First;
+        object paragraphs = Get<object>(rangeObject, "Paragraphs");
+        object first = Get<object>(paragraphs, "First");
         if (bounds is { } candidate && paragraphsChecked is not null)
         {
-            dynamic paragraph = first.Range;
-            int end = paragraph.End;
+            object paragraph = Get<object>(first, "Range");
+            int end = Get<int>(paragraph, "End");
             // Reuse the result for sentences contained in this paragraph, excluding its end marker.
             if (candidate.End < end)
             {
                 bool nearTable = AdjacentParagraphIsTable(first, -1) || AdjacentParagraphIsTable(first, 1);
-                paragraphsChecked.Add((new WordRange((int)paragraph.Start, end - 1), nearTable));
+                paragraphsChecked.Add((new WordRange(Get<int>(paragraph, "Start"), end - 1), nearTable));
                 return nearTable;
             }
         }
-        return AdjacentParagraphIsTable(first, -1) || AdjacentParagraphIsTable(paragraphs.Last, 1);
+        return AdjacentParagraphIsTable(first, -1) || AdjacentParagraphIsTable(Get<object>(paragraphs, "Last"), 1);
     }
 
-    private static bool AdjacentParagraphIsTable(dynamic paragraph, int direction)
+    private static bool AdjacentParagraphIsTable(object paragraph, int direction)
     {
         // Skip blank spacer paragraphs without traversing long runs of empty document content.
         for (int index = 0; index < 8; index++)
         {
-            paragraph = direction < 0 ? paragraph.Previous(1) : paragraph.Next(1);
-            if (paragraph is null) return false;
+            if (Call(paragraph, direction < 0 ? "Previous" : "Next", 1) is not { } neighbor) return false;
+            paragraph = neighbor;
 
-            dynamic range = paragraph.Range;
-            string text = range.Text ?? "";
+            object range = Get<object>(paragraph, "Range");
+            string text = Get<string?>(range, "Text") ?? "";
             // An end-of-row paragraph can contain a cell marker even when Word reports it as outside the table.
-            if (text.Contains('\a') || (bool)range.Information[WdWithinTable]) return true;
+            if (text.Contains('\a') || Get<bool>(range, "Information", WdWithinTable)) return true;
             if (!text.All(IsSeparator)) return false;
         }
         return false;
@@ -266,7 +268,7 @@ internal sealed class WordFocus(nint pane) : IDisposable
 
     private void RevealAtEdge(object previous, int direction, Rectangle viewport, Action onScroll)
     {
-        var anchors = Anchors();
+        var anchors = Anchors(ReadSelectionGeometry());
         if (VerticallyVisible(anchors.Start, viewport) && VerticallyVisible(anchors.End, viewport)) return;
 
         bool nearEdge = VerticallyVisible(anchors.Start, viewport) || VerticallyVisible(anchors.End, viewport);
@@ -274,7 +276,7 @@ internal sealed class WordFocus(nint pane) : IDisposable
             direction = VerticallyVisible(anchors.Start, viewport) ? 1 : -1;
         else
         {
-            var origin = RangeAnchors(previous);
+            var origin = Anchors(ReadGeometry(previous));
             var edge = direction > 0 ? origin.End : origin.Start;
             nearEdge = VerticallyVisible(edge, viewport) && edge is Rectangle bounds &&
                 (direction > 0 ? viewport.Bottom - bounds.Bottom : bounds.Top - viewport.Top) < viewport.Height / 3;
@@ -283,11 +285,11 @@ internal sealed class WordFocus(nint pane) : IDisposable
         onScroll();
         if (nearEdge)
         {
-            dynamic pane = window.ActivePane;
+            object pane = Get<object>(window, "ActivePane");
             for (int attempt = 0; attempt < 3; attempt++)
             {
                 Scroll(pane, direction, lines: 2);
-                var visible = Anchors();
+                var visible = Anchors(ReadSelectionGeometry());
                 if (VerticallyVisible(direction > 0 ? visible.End : visible.Start, viewport)) return;
                 if (anchors != (null, null) && visible == anchors) break;
                 anchors = visible;
@@ -295,33 +297,32 @@ internal sealed class WordFocus(nint pane) : IDisposable
         }
 
         // A range far from the viewport can still require Word to jump directly to it.
-        window.ScrollIntoView(Sentence, direction < 0);
+        Call(window, "ScrollIntoView", Sentence, direction < 0);
     }
 
     private static bool VerticallyVisible(Rectangle? rectangle, Rectangle viewport) =>
         rectangle is Rectangle bounds && bounds.Top >= viewport.Top && bounds.Bottom <= viewport.Bottom;
 
-    private void Select(object range)
+    private void Select(object range, WordRange bounds)
     {
         sentence = range;
-        selected = Offsets((dynamic)range);
+        selected = bounds;
         InvalidatePrepared();
     }
 
-    private static WordRange Offsets(dynamic range) => new((int)range.Start, (int)range.End);
+    private static WordRange Offsets(object range) => new(Get<int>(range, "Start"), Get<int>(range, "End"));
 
-    internal void PreloadNeighbors(nint root, int direction, bool autoScroll, bool afterScroll, Action<Action> post)
+    internal void PreloadNeighbors(nint root, int direction, bool autoScroll, Action<Action> post)
     {
         if (selected is not { } origin || measured is not { } frame || requestedFrom == origin) return;
-        if (HasPreparedAhead(origin, frame.Layout, direction, Ahead - 1) &&
-            HasPreparedAhead(origin, frame.Layout, -direction, Behind - 1)) return;
+        if (HasPreparedAhead(origin, frame.Layout, direction, Ahead) &&
+            HasPreparedAhead(origin, frame.Layout, -direction, Behind)) return;
 
         TrimPrepared(prepared, origin);
         requestedFrom = origin;
         lock (preloadGate)
         {
-            pending = new PrefetchRequest(origin, frame, root, direction, afterScroll ? Ahead - 1 : Ahead,
-                afterScroll ? Behind - 1 : Behind, autoScroll, layoutVersion, post);
+            pending = new PrefetchRequest(origin, frame, root, direction, autoScroll, layoutVersion, post);
             if (preloadWorker is null)
             {
                 preloadWorker = new Thread(PreloadLoop) { IsBackground = true, Name = "FocusHelper Word prefetch" };
@@ -387,31 +388,24 @@ internal sealed class WordFocus(nint pane) : IDisposable
             Native.GetForegroundWindow() == request.Root &&
             ReadLayout(Native.ClientBounds(Pane)) == layout;
         if (!Current()) return;
-        dynamic document = window.Document;
+        object document = Get<object>(window, "Document");
         var origin = request.Origin;
         TrimPrepared(known, origin);
         var paragraphsChecked = new List<(WordRange Range, bool NearTable)>();
         if (!known.TryGetValue(origin, out var center))
         {
             bool nearTable = request.AutoScroll &&
-                IsNearTable((object)document.Range(origin.Start, origin.End), origin, paragraphsChecked);
+                IsNearTable(GetRange(document, origin.Start, origin.End), origin, paragraphsChecked);
             known[origin] = center = new PreparedSentence(origin, nearTable, request.Frame);
         }
         else if (center.Frame.IsVisibleAt(layout) is null)
             center.Frame = request.Frame;
 
-        var forward = center;
-        var backward = center;
         int lineHeight = request.Frame.Anchors.Start?.Height ?? request.Frame.Anchors.End?.Height ?? 22;
         int? documentEnd = null;
-        for (int distance = 0; distance < request.Ahead && (forward is not null || distance < request.Behind && backward is not null) &&
-            Current(); distance++)
-        {
-            if (forward is not null)
-                forward = ReadNext(forward, request.Direction);
-            if (distance < request.Behind && backward is not null && Current())
-                backward = ReadNext(backward, -request.Direction);
-        }
+        var forward = ReadNext(center, request.Direction);
+        if (Current()) ReadNext(center, -request.Direction);
+        if (forward is not null && Current()) ReadNext(forward, request.Direction);
 
         PreparedSentence? ReadNext(PreparedSentence source, int direction)
         {
@@ -421,8 +415,8 @@ internal sealed class WordFocus(nint pane) : IDisposable
                 bool? visible = existing.Frame.IsVisibleAt(layout);
                 if (visible is null)
                 {
-                    object adjacentRange = document.Range(adjacent.Start, adjacent.End);
-                    var frame = MeasurePrepared((object)document, adjacent, adjacentRange, layout, lineHeight);
+                    object adjacentRange = GetRange(document, adjacent.Start, adjacent.End);
+                    var frame = MeasurePrepared(document, adjacent, adjacentRange, layout, lineHeight);
                     if (!Current()) return null;
                     existing.Frame = frame;
                     visible = frame.IsVisible;
@@ -431,14 +425,13 @@ internal sealed class WordFocus(nint pane) : IDisposable
                 return visible.Value ? existing : null;
             }
 
-            documentEnd ??= (int)document.Content.End;
-            object? candidate = FindAdjacent((object)document, documentEnd.Value, source.Range.Start, source.Range.End,
-                direction, attempts: 6);
-            if (candidate is null) return null;
-            WordRange range = Offsets((dynamic)candidate);
+            documentEnd ??= DocumentEnd(document);
+            if (FindAdjacent(document, documentEnd.Value, source.Range, direction, attempts: 6) is not { } next)
+                return null;
+            var (candidate, range) = next;
             if (!known.TryGetValue(range, out var target))
             {
-                Frame frame = MeasurePrepared((object)document, range, candidate, layout, lineHeight);
+                Frame frame = MeasurePrepared(document, range, candidate, layout, lineHeight);
                 bool nearTable = request.AutoScroll && IsNearTable(candidate, range, paragraphsChecked);
                 if (!Current()) return null;
                 known[range] = target = new PreparedSentence(range, nearTable, frame);
@@ -446,7 +439,7 @@ internal sealed class WordFocus(nint pane) : IDisposable
             else
             {
                 var frame = target.Frame.IsVisibleAt(layout) is null
-                    ? MeasurePrepared((object)document, range, candidate, layout, lineHeight) : target.Frame;
+                    ? MeasurePrepared(document, range, candidate, layout, lineHeight) : target.Frame;
                 if (!Current()) return null;
                 target.Frame = frame;
             }
@@ -473,11 +466,8 @@ internal sealed class WordFocus(nint pane) : IDisposable
     {
         if (TryPoint(range) is Rectangle line && line.Height <= lineHeight + 2)
             return new Frame(layout, (line, line), [line]);
-        var anchors = RangeAnchors(documentObject, bounds.Start, bounds.End);
-        var fragments = new List<Rectangle>();
-        if (anchors != (null, null))
-            MeasureSegment(documentObject, bounds.Start, bounds.End, anchors.Start, anchors.End, fragments);
-        return new Frame(layout, anchors, fragments.ToArray());
+        var anchors = RangeAnchors(documentObject, bounds);
+        return new Frame(layout, anchors, anchors == (null, null) ? [] : MeasureRange(documentObject, bounds, anchors));
     }
 
     private static PreparedSentence Copy(PreparedSentence sentence) =>
@@ -512,41 +502,42 @@ internal sealed class WordFocus(nint pane) : IDisposable
         }
     }
 
-    private static object? FindAdjacent(object documentObject, int limit, int currentStart, int currentEnd, int direction,
+    private static (object Range, WordRange Bounds)? FindAdjacent(object document, int limit, WordRange current, int direction,
         int attempts = int.MaxValue)
     {
-        dynamic document = documentObject;
-        int position = direction > 0 ? currentEnd : currentStart - 1;
+        int position = direction > 0 ? current.End : current.Start - 1;
 
         while (position >= 0 && position < limit - 1 && attempts-- > 0)
         {
-            dynamic candidate = document.Range(position, position);
-            candidate.Expand(3);
-            int next = direction > 0 ? Math.Max(position + 1, (int)candidate.End)
-                : Math.Min(position - 1, (int)candidate.Start - 1);
-            if (Trim(candidate) && (direction > 0 ? candidate.Start > currentStart : candidate.Start < currentStart))
-                return candidate;
+            object candidate = GetRange(document, position, position);
+            Call(candidate, "Expand", 3);
+            var bounds = Offsets(candidate);
+            int next = direction > 0 ? Math.Max(position + 1, bounds.End) : Math.Min(position - 1, bounds.Start - 1);
+            if (Trim(candidate, bounds, document) is { } trimmed &&
+                (direction > 0 ? trimmed.Start > current.Start : trimmed.Start < current.Start))
+                return (candidate, trimmed);
             position = next;
         }
 
         return null;
     }
 
-    private static bool Trim(dynamic range)
+    private static WordRange? Trim(object range, WordRange bounds, object? document = null)
     {
         // Word can return a two-character cell marker for one document position.
-        string text = range.Text ?? "";
-        if (text.All(IsSeparator)) return false;
-        if (!IsSeparator(text[0]) && !IsSeparator(text[^1])) return true;
-        int start = range.Start;
-        int end = range.End;
-        dynamic document = range.Document;
+        string text = Get<string?>(range, "Text") ?? "";
+        if (text.All(IsSeparator)) return null;
+        if (!IsSeparator(text[0]) && !IsSeparator(text[^1])) return bounds;
+        int start = bounds.Start;
+        int end = bounds.End;
+        document ??= Get<object>(range, "Document");
         if (IsSeparator(text[0]))
-            while (start < end && IsSeparatorRange(document.Range(start, start + 1).Text)) start++;
+            while (start < end && IsSeparatorRange(Get<string?>(GetRange(document, start, start + 1), "Text"))) start++;
         if (IsSeparator(text[^1]))
-            while (end > start && IsSeparatorRange(document.Range(end - 1, end).Text)) end--;
-        range.SetRange(start, end);
-        return start < end;
+            while (end > start && IsSeparatorRange(Get<string?>(GetRange(document, end - 1, end), "Text"))) end--;
+        if (start >= end) return null;
+        Call(range, "SetRange", start, end);
+        return new WordRange(start, end);
     }
 
     private static bool IsSeparator(char value) => char.IsWhiteSpace(value) || value == '\a';
@@ -556,8 +547,9 @@ internal sealed class WordFocus(nint pane) : IDisposable
     {
         try
         {
-            int x = 0, y = 0, width = 0, height = 0;
-            window.GetPoint(ref x, ref y, ref width, ref height, range);
+            object[] args = [0, 0, 0, 0, range];
+            window.GetType().InvokeMember("GetPoint", BindingFlags.InvokeMethod, null, window, args, GetPointByRef, null, null);
+            int x = (int)args[0], y = (int)args[1], width = (int)args[2], height = (int)args[3];
             if (height <= 0) return null;
             return new Rectangle(x, y, Math.Max(width, 1), height);
         }
@@ -567,70 +559,111 @@ internal sealed class WordFocus(nint pane) : IDisposable
         }
     }
 
-    internal (Rectangle? Start, Rectangle? End) Anchors() =>
-        Sentence is { } range ? RangeAnchors((object)range) : (null, null);
-
-    private (Rectangle? Start, Rectangle? End) RangeAnchors(object rangeObject)
+    private static ParameterModifier PointParameters()
     {
-        dynamic range = rangeObject;
-        int start = range.Start;
-        int end = range.End;
-        return RangeAnchors((object)range.Document, start, end);
+        var modifier = new ParameterModifier(5);
+        for (int index = 0; index < 4; index++) modifier[index] = true;
+        return modifier;
     }
 
-    private (Rectangle? Start, Rectangle? End) RangeAnchors(object documentObject, int start, int end)
+    // Invoke Word's IDispatch directly so the first click does not initialize a dynamic binder at each call site.
+    private static T Get<T>(object target, string property, params object[] args) =>
+        (T)target.GetType().InvokeMember(property, BindingFlags.GetProperty, null, target, args)!;
+
+    private static object? Call(object target, string method, params object?[] args) =>
+        target.GetType().InvokeMember(method, BindingFlags.InvokeMethod, null, target, args);
+
+    private static int DocumentEnd(object document) => Get<int>(Get<object>(document, "Content"), "End");
+
+    private static object GetRange(object document, int start, int end) => Call(document, "Range", start, end)!;
+
+    internal SelectionGeometry? ReadSelectionGeometry() => Sentence is { } range ? ReadGeometry(range) : null;
+
+    private static SelectionGeometry ReadGeometry(object range)
     {
-        if (end <= start) return (null, null);
-        dynamic document = documentObject;
-        return (TryPoint(document.Range(start, start + 1)), TryPoint(document.Range(end - 1, end)));
+        var bounds = Offsets(range);
+        return new SelectionGeometry(Get<object>(range, "Document"), bounds.Start, bounds.End);
     }
 
-    internal Rectangle[] Measure((Rectangle?, Rectangle?) anchors) =>
-        Sentence is { } range ? Measure((object)range, anchors).ToArray() : [];
+    internal (Rectangle? Start, Rectangle? End) Anchors(SelectionGeometry? geometry) => geometry is { } range
+        ? RangeAnchors(range.Document, new WordRange(range.Start, range.End)) : (null, null);
 
-    private List<Rectangle> Measure(object range, (Rectangle? Start, Rectangle? End)? anchors = null)
+    private (Rectangle? Start, Rectangle? End) RangeAnchors(object document, WordRange bounds) => bounds.Start < bounds.End
+        ? (TryPoint(GetRange(document, bounds.Start, bounds.Start + 1)), TryPoint(GetRange(document, bounds.End - 1, bounds.End)))
+        : (null, null);
+
+    internal Rectangle[] Measure(SelectionGeometry? geometry, (Rectangle?, Rectangle?) anchors) => geometry is { } range
+        ? MeasureRange(range.Document, new WordRange(range.Start, range.End), anchors) : [];
+
+    private Rectangle[] MeasureRange(object document, WordRange bounds, (Rectangle? Start, Rectangle? End) anchors)
     {
-        dynamic target = range;
         var fragments = new List<Rectangle>();
-        int start = target.Start;
-        int end = target.End;
-        var endpoints = anchors ?? RangeAnchors(range);
-        MeasureSegment(target.Document, start, end, endpoints.Start, endpoints.End, fragments);
-        return fragments;
+        MeasureSegment(document, bounds.Start, bounds.End, anchors.Start, anchors.End, fragments);
+        return fragments.ToArray();
     }
 
-    private void MeasureSegment(object documentObject, int start, int end,
+    private void MeasureSegment(object document, int start, int end,
         Rectangle? first, Rectangle? last, List<Rectangle> fragments)
     {
         if (start >= end) return;
-        dynamic document = documentObject;
         if (end - start == 1)
         {
             if (first is Rectangle character) fragments.Add(character);
             return;
         }
 
-        if (first is Rectangle a && last is Rectangle b &&
-            a.Top < b.Bottom && b.Top < a.Bottom &&
-            TryPoint(document.Range(start, end)) is Rectangle line &&
-            line.Height <= Math.Max(a.Height, b.Height) + 2)
+        if (first is Rectangle a && last is Rectangle b)
         {
-            fragments.Add(line);
-            return;
+            int lineHeight = Math.Max(a.Height, b.Height) + 2;
+            if (SameLine(a, b) && TryPoint(GetRange(document, start, end)) is Rectangle line && line.Height <= lineHeight)
+            {
+                fragments.Add(line);
+                return;
+            }
+            if (b.Top >= a.Bottom && b.Top - a.Top <= lineHeight &&
+                TryMeasureTwoLines(document, start, end, a, b, lineHeight) is { } lines)
+            {
+                fragments.Add(lines.First);
+                fragments.Add(lines.Last);
+                return;
+            }
         }
 
         var middle = start + (end - start) / 2;
-        var leftEnd = middle - start == 1 ? first : TryPoint(document.Range(middle - 1, middle));
-        var rightStart = end - middle == 1 ? last : TryPoint(document.Range(middle, middle + 1));
-        MeasureSegment(documentObject, start, middle, first, leftEnd, fragments);
-        MeasureSegment(documentObject, middle, end, rightStart, last, fragments);
+        var leftEnd = middle - start == 1 ? first : TryPoint(GetRange(document, middle - 1, middle));
+        var rightStart = end - middle == 1 ? last : TryPoint(GetRange(document, middle, middle + 1));
+        MeasureSegment(document, start, middle, first, leftEnd, fragments);
+        MeasureSegment(document, middle, end, rightStart, last, fragments);
     }
+
+    private (Rectangle First, Rectangle Last)? TryMeasureTwoLines(object document, int start, int end,
+        Rectangle first, Rectangle last, int lineHeight)
+    {
+        // Find the wrap with one character probe per step, then ask Word for each complete line.
+        int upperLine = start, lowerLine = end - 1;
+        while (lowerLine - upperLine > 1)
+        {
+            int middle = upperLine + (lowerLine - upperLine) / 2;
+            if (TryPoint(GetRange(document, middle, middle + 1)) is not Rectangle point) return null;
+            bool upper = SameLine(first, point), lower = SameLine(last, point);
+            if (upper == lower) return null;
+            if (upper) upperLine = middle;
+            else lowerLine = middle;
+        }
+        if (TryPoint(GetRange(document, start, lowerLine)) is Rectangle top && top.Height <= lineHeight &&
+            top.Contains(first) && TryPoint(GetRange(document, lowerLine, end)) is Rectangle bottom &&
+            bottom.Height <= lineHeight && bottom.Contains(last) && !SameLine(top, bottom))
+            return (top, bottom);
+        return null;
+    }
+
+    private static bool SameLine(Rectangle first, Rectangle last) => first.Top < last.Bottom && last.Top < first.Bottom;
 
     private void Center(Rectangle viewport, Action onScroll)
     {
-        if (Sentence is not { } range) return;
-        dynamic paneObject = window.ActivePane;
-        var anchors = Anchors();
+        if (ReadSelectionGeometry() is not { } range) return;
+        object paneObject = Get<object>(window, "ActivePane");
+        var anchors = Anchors(range);
         bool scrolling = false;
         void BeforeScroll()
         {
@@ -640,12 +673,10 @@ internal sealed class WordFocus(nint pane) : IDisposable
         }
         if (anchors.Start is null || anchors.End is null)
         {
-            int start = range.Start;
-            int end = range.End;
-            int middle = start + (end - start) / 2;
+            int middle = range.Start + (range.End - range.Start) / 2;
             BeforeScroll();
-            window.ScrollIntoView(range.Document.Range(middle, middle + 1), true);
-            anchors = Anchors();
+            Call(window, "ScrollIntoView", GetRange(range.Document, middle, middle + 1), true);
+            anchors = Anchors(ReadSelectionGeometry());
         }
 
         int? previousOffset = null;
@@ -673,13 +704,12 @@ internal sealed class WordFocus(nint pane) : IDisposable
             Scroll(paneObject, direction);
             previousOffset = offset;
             previousDirection = direction;
-            anchors = Anchors();
+            anchors = Anchors(ReadSelectionGeometry());
         }
     }
 
-    private static void Scroll(dynamic paneObject, int direction, int lines = 1)
+    private static void Scroll(object paneObject, int direction, int lines = 1)
     {
-        if (direction > 0) paneObject.SmallScroll(lines, 0, 0, 0);
-        else paneObject.SmallScroll(0, lines, 0, 0);
+        Call(paneObject, "SmallScroll", direction > 0 ? lines : 0, direction < 0 ? lines : 0, 0, 0);
     }
 }
