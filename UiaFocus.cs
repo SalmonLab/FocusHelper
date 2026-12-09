@@ -186,7 +186,7 @@ internal sealed class UiaFocus
         return null;
     }
 
-    internal bool Move(int step)
+    internal bool Move(int step, bool autoScroll)
     {
         if (sentence is null || sentenceText is null) return false;
         var documentRange = text.DocumentRange;
@@ -216,7 +216,8 @@ internal sealed class UiaFocus
             sentenceIndex = -1;
             return false;
         }
-        if (remainingSteps == 0)
+        if (!autoScroll && Measure(Viewport, next).Length == 0) return false;
+        if (autoScroll && remainingSteps == 0)
         {
             previousSentence = sentence;
             previousSentenceText = sentenceText;
@@ -226,7 +227,7 @@ internal sealed class UiaFocus
         sentenceText = item.Text;
         sentenceIndex = target;
         direction = step;
-        remainingSteps = 14;
+        remainingSteps = autoScroll ? 14 : 0;
         settleUntil = 0;
         return true;
     }
@@ -317,19 +318,20 @@ internal sealed class UiaFocus
         return null;
     }
 
-    internal Rectangle[] Measure(Rectangle viewport)
+    internal Rectangle[] Measure(Rectangle viewport) => sentence is null ? [] : Measure(viewport, sentence);
+
+    private Rectangle[] Measure(Rectangle viewport, TextPatternRange range)
     {
-        if (sentence is null) return [];
         viewport = Rectangle.Intersect(viewport, ScreenRectangle(document.Current.BoundingRectangle));
-        var boxes = sentence.GetBoundingRectangles()
+        var boxes = range.GetBoundingRectangles()
             .Select(box => Rectangle.Intersect(ScreenRectangle(box), viewport))
             .Where(box => box.Width > 1 && box.Height > 1)
             .ToArray();
-        if (ReferenceEquals(measuredSentence, sentence) && boxes.AsSpan().SequenceEqual(measuredBoxes))
+        if (ReferenceEquals(measuredSentence, range) && boxes.AsSpan().SequenceEqual(measuredBoxes))
             return measuredFragments;
-        measuredSentence = sentence;
+        measuredSentence = range;
         measuredBoxes = boxes;
-        var verified = new List<Rectangle>(boxes.Where(ContainsSentenceText));
+        var verified = new List<Rectangle>(boxes.Where(box => ContainsSentenceText(box, range)));
         // Chrome may fail the hit test for a style fragment even when its rectangle
         // belongs to the exact sentence range. Keep adjoining pieces on a verified
         // visual line, while dropping isolated rectangles from offscreen ranges.
@@ -353,15 +355,15 @@ internal sealed class UiaFocus
             left.Left <= right.Right + 2 && right.Left <= left.Right + 2;
     }
 
-    private bool ContainsSentenceText(Rectangle fragment)
+    private bool ContainsSentenceText(Rectangle fragment, TextPatternRange range)
     {
         // Chrome sometimes reports synthetic text boxes at the edge of an offscreen range.
         // The middle of a real fragment maps back to a character of this sentence.
         var hit = text.RangeFromPoint(new System.Windows.Point(
             fragment.Left + fragment.Width / 2.0, fragment.Top + fragment.Height / 2.0));
         return hit is not null &&
-            hit.CompareEndpoints(TextPatternRangeEndpoint.Start, sentence!, TextPatternRangeEndpoint.Start) >= 0 &&
-            hit.CompareEndpoints(TextPatternRangeEndpoint.Start, sentence!, TextPatternRangeEndpoint.End) < 0;
+            hit.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.Start) >= 0 &&
+            hit.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End) < 0;
     }
 
     internal bool CenterStep(Rectangle viewport, Rectangle[] fragments)

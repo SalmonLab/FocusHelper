@@ -7,6 +7,7 @@ using Windows.Storage.Streams;
 
 internal sealed class CodeFocus
 {
+    private const double WheelUnitsPerPixel = 120.0 / 50;
     private readonly nint root;
     private readonly AutomationElement panel;
     private readonly TextPattern editor;
@@ -42,7 +43,9 @@ internal sealed class CodeFocus
         var walker = TreeWalker.RawViewWalker;
         foreach (AutomationElement input in source.FindAll(TreeScope.Descendants, condition))
         {
-            if (!input.Current.ClassName.StartsWith("inputarea ", StringComparison.Ordinal)) continue;
+            var editorClass = input.Current.ClassName;
+            if (editorClass != "native-edit-context" &&
+                !editorClass.StartsWith("inputarea ", StringComparison.Ordinal)) continue;
             var panel = walker.GetParent(input);
             if (panel?.Current.ClassName != "overflow-guard" || panel.Current.IsOffscreen) continue;
             if (input.TryGetCurrentPattern(TextPattern.Pattern, out var provider) &&
@@ -69,7 +72,7 @@ internal sealed class CodeFocus
         return picked.Fragments;
     }
 
-    internal async Task<Rectangle[]?> MoveAsync(int step, Func<bool> isCurrent)
+    internal async Task<Rectangle[]?> MoveAsync(int step, bool autoScroll, Func<bool> isCurrent, Action onScrolled)
     {
         if (selected is not { } previous || selectedDocument is not { } document) return null;
         if (!string.Equals(document, editor.DocumentRange.GetText(-1), StringComparison.Ordinal))
@@ -82,40 +85,61 @@ internal sealed class CodeFocus
 
         var viewport = Viewport;
         if (viewport.IsEmpty) return null;
-        var point = new Point(viewport.Left + viewport.Width / 2, viewport.Top + viewport.Height / 2);
-        CodeMatch? displayed = null;
-        int? expectedY = null;
-        int wheelTotal = 0;
-        for (int attempt = 0; attempt < 5 && isCurrent() && Viewport == viewport; attempt++)
-        {
-            var runs = await ReadAsync(viewport);
-            if (!isCurrent() || Viewport != viewport) return null;
-            if (attempt == 0 && Math.Abs(target.Value.Line - previous.Line) == 1)
-            {
-                int lineHeight = CodeTextLayout.LineHeight(runs);
-                expectedY = step > 0 ? selectedLine.Bottom + lineHeight / 2 : selectedLine.Top - lineHeight / 2;
-            }
-            displayed = CodeTextLayout.LocateMatch(document, runs, target.Value, expectedY, step);
-            if (attempt == 4) break;
-            double distance = displayed is { Fragments.Length: > 0 } match
-                ? point.Y - (match.Fragments.Min(box => box.Top) + match.Fragments.Max(box => box.Bottom)) / 2.0
-                : -step * viewport.Height * 0.55;
-            if (Math.Abs(distance) <= 8) break;
-            int wheel = (int)Math.Clamp(Math.Round(distance * 2.4), -2400, 2400);
-            if (!Native.ScrollCodeWindow(root, point, wheel)) break;
-            wheelTotal += wheel;
-            expectedY = displayed is { } position
-                ? (step > 0 ? position.LineBounds.Top : position.LineBounds.Bottom) + (int)Math.Round(distance)
-                : null;
-            await Task.Delay(100);
-        }
+        var runs = await ReadAsync(viewport);
         if (!isCurrent() || Viewport != viewport) return null;
-        if (displayed is not { Fragments.Length: > 0 })
+        int lineHeight = CodeTextLayout.LineHeight(runs);
+        int lineDelta = target.Value.Line - previous.Line;
+        int? expectedY = Math.Abs(lineDelta) == 1
+            ? step > 0 ? selectedLine.Bottom + lineHeight / 2 : selectedLine.Top - lineHeight / 2
+            : null;
+        var displayed = CodeTextLayout.LocateMatch(document, runs, target.Value, expectedY, step);
+        bool targetVisible = displayed is { Fragments.Length: > 0 };
+        if (!autoScroll && !targetVisible) return null;
+
+        double center = viewport.Top + viewport.Height / 2.0;
+        double targetCenter;
+        if (targetVisible)
         {
-            if (wheelTotal != 0) Native.ScrollCodeWindow(root, point, -wheelTotal);
-            return null;
+            targetCenter = (displayed!.Fragments.Min(box => box.Top) +
+                displayed.Fragments.Max(box => box.Bottom)) / 2.0;
         }
-        selected = target;
+        else
+        {
+            if (lineDelta == 0) return null;
+            // Estimate the first offscreen row from the visible end of the previous line.
+            double edge = step > 0 ? selectedLine.Bottom : selectedLine.Top;
+            targetCenter = edge + (lineDelta - step * 0.5) * lineHeight;
+            if (step > 0 ? targetCenter + lineHeight < viewport.Bottom :
+                targetCenter - lineHeight > viewport.Top) return null;
+        }
+
+        var point = new Point(viewport.Left + viewport.Width / 2, (int)center);
+        double distance = center - targetCenter;
+        int wheel = (int)Math.Clamp(Math.Round(distance * WheelUnitsPerPixel), -2400, 2400);
+        if (autoScroll && Math.Abs(distance) > 8 && Native.ScrollCodeWindow(root, point, wheel))
+        {
+            // Correcting an under- or overshoot with another wheel event visibly moves the editor again.
+            onScrolled();
+            await Task.Delay(100);
+            if (!isCurrent() || Viewport != viewport) return null;
+            var settledRuns = await ReadAsync(viewport);
+            if (!isCurrent() || Viewport != viewport) return null;
+            expectedY = displayed is { } before
+                ? (step > 0 ? before.LineBounds.Top : before.LineBounds.Bottom) + (int)Math.Round(distance)
+                : null;
+            displayed = CodeTextLayout.LocateMatch(document, settledRuns, target.Value, expectedY, step);
+            if (displayed is not { Fragments.Length: > 0 })
+                displayed = CodeTextLayout.LocateMatch(document, settledRuns, previous, null, step);
+            if (displayed is not { Fragments.Length: > 0 })
+            {
+                selected = null;
+                return [];
+            }
+        }
+
+        if (displayed is not { Fragments.Length: > 0 })
+            return null;
+        selected = displayed.Selection;
         selectedLine = displayed.LineBounds;
         return displayed.Fragments;
     }

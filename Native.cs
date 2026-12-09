@@ -42,6 +42,7 @@ internal static class Native
     }
     [DllImport("user32.dll")] internal static extern bool IsWindowVisible(nint window);
     [DllImport("user32.dll")] internal static extern bool IsChild(nint parent, nint child);
+    [DllImport("user32.dll")] internal static extern nint GetParent(nint window);
     [DllImport("user32.dll")] internal static extern nint WindowFromPoint(ScreenPoint point);
     [DllImport("user32.dll")] internal static extern bool GetClientRect(nint window, out Rect rect);
     [DllImport("user32.dll")] internal static extern bool ClientToScreen(nint window, ref ScreenPoint point);
@@ -101,6 +102,55 @@ internal static class Native
 
     internal static bool ScrollEditorLines(nint pane, int lines)
         => SendMessageTimeout(pane, 0x00B6, 0, lines, 2, 50, out var result) != 0 && result != 0;
+
+    [DllImport("user32.dll")]
+    private static extern bool GetScrollInfo(nint window, int bar, ref ScrollInfo info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ScrollInfo
+    {
+        public uint Size, Mask;
+        public int Minimum, Maximum;
+        public uint Page;
+        public int Position, TrackPosition;
+    }
+
+    internal readonly record struct ScrollPosition(int Minimum, int Maximum, int Page, int Position);
+
+    internal static ScrollPosition? ScrollbarPosition(nint scrollbar)
+    {
+        if (scrollbar == 0) return null;
+        var info = new ScrollInfo { Size = (uint)Marshal.SizeOf<ScrollInfo>(), Mask = 7 };
+        return GetScrollInfo(scrollbar, 2, ref info)
+            ? new ScrollPosition(info.Minimum, info.Maximum, (int)info.Page, info.Position)
+            : null;
+    }
+
+    internal static (nint Vertical, nint Horizontal) WordScrollbars(nint pane)
+    {
+        nint parent = GetParent(pane);
+        nint vertical = 0, horizontal = 0;
+        var viewport = ClientBounds(pane);
+        EnumChildWindows(parent, (child, _) =>
+        {
+            if (GetParent(child) != parent || ClassName(child) != "NUIScrollbar" || !IsWindowVisible(child))
+                return true;
+            var bounds = ClientBounds(child);
+            if (bounds.Height > bounds.Width && Math.Abs(bounds.Right - viewport.Right) <= 32 &&
+                Math.Abs(bounds.Top - viewport.Top) <= 8)
+                vertical = child;
+            else if (bounds.Width > bounds.Height && Math.Abs(bounds.Bottom - viewport.Bottom) <= 32)
+                horizontal = child;
+            return true;
+        }, 0);
+        return (vertical, horizontal);
+    }
+
+    internal static bool TrackWordScroll(nint scrollbar, int position) =>
+        SendMessageTimeout(GetParent(scrollbar), 0x0115, (position << 16) | 4, scrollbar, 2, 15, out _) != 0;
+
+    internal static void EndWordScroll(nint scrollbar) =>
+        SendMessageTimeout(GetParent(scrollbar), 0x0115, 8, scrollbar, 2, 15, out _);
 
     [DllImport("user32.dll")]
     private static extern bool PostMessage(nint window, uint message, nint wParam, nint lParam);
