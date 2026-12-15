@@ -33,6 +33,14 @@ internal sealed class UiaFocus
     private Rectangle[] measuredFragments = [];
     internal bool IsCentering => remainingSteps > 0;
 
+    internal void CancelCentering()
+    {
+        remainingSteps = 0;
+        previousSentence = null;
+        previousSentenceText = null;
+        settleUntil = 0;
+    }
+
     private UiaFocus(AutomationElement document, TextPattern text, nint editorPane)
     {
         mainDocument = this.document = scrollElement = document;
@@ -369,11 +377,7 @@ internal sealed class UiaFocus
     internal bool CenterStep(Rectangle viewport, Rectangle[] fragments)
     {
         if (remainingSteps <= 0) return false;
-        if (editorPane != 0)
-        {
-            CenterEditor(viewport, fragments);
-            return false;
-        }
+        if (editorPane != 0) return CenterEditor(viewport, fragments);
         if (scroll is null)
         {
             remainingSteps = 0;
@@ -381,7 +385,11 @@ internal sealed class UiaFocus
             return false;
         }
         viewport = Rectangle.Intersect(viewport, ScreenRectangle(scrollElement.Current.BoundingRectangle));
-        if (viewport.IsEmpty) return false;
+        if (viewport.Width <= 0 || viewport.Height <= 0)
+        {
+            CancelCentering();
+            return true;
+        }
         if (Environment.TickCount64 < settleUntil) return false;
         remainingSteps--;
         var state = scroll.Current;
@@ -421,18 +429,18 @@ internal sealed class UiaFocus
         }
         scroll.SetScrollPercent(ScrollPattern.NoScroll, next);
         settleUntil = Environment.TickCount64 + 100;
-        return false;
+        return true; // The measured rectangles belong to the pre-scroll layout.
     }
 
-    private void CenterEditor(Rectangle viewport, Rectangle[] fragments)
+    private bool CenterEditor(Rectangle viewport, Rectangle[] fragments)
     {
-        if (Environment.TickCount64 < settleUntil) return;
+        if (Environment.TickCount64 < settleUntil) return false;
         remainingSteps--;
         if (fragments.Length == 0)
         {
             sentence!.ScrollIntoView(direction > 0);
             settleUntil = Environment.TickCount64 + 30;
-            return;
+            return true;
         }
 
         var top = fragments.Min(box => box.Top);
@@ -444,9 +452,10 @@ internal sealed class UiaFocus
             !Native.ScrollEditorLines(editorPane, lines))
         {
             remainingSteps = 0;
-            return;
+            return false;
         }
         settleUntil = Environment.TickCount64 + 30;
+        return true;
     }
 
     private static readonly Regex LeadingReferences = new(

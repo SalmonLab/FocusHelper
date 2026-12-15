@@ -75,6 +75,16 @@ internal sealed class WordFocus(nint pane) : IDisposable
     internal nint Pane { get; } = pane;
     internal bool HasSentence => selected is not null;
 
+    // IDispatch may surface the same provider failure directly or via reflection.
+    internal static bool IsProviderError(Exception error) => error.GetBaseException() is
+        COMException or InvalidComObjectException or InvalidOperationException or InvalidCastException
+        or MissingMemberException or UnauthorizedAccessException or ArgumentException;
+
+    internal static bool IsBusy(Exception error) => error.GetBaseException() is COMException
+    {
+        HResult: unchecked((int)0x80010001) or unchecked((int)0x8001010A) // RPC_E_CALL_REJECTED / SERVERCALL_RETRYLATER
+    };
+
     private object? Sentence => sentence ??= selected is { } range
         ? GetRange(Get<object>(window, "Document"), range.Start, range.End) : null;
 
@@ -193,13 +203,10 @@ internal sealed class WordFocus(nint pane) : IDisposable
         {
             if (Get<int>(hit, "StoryType") != 1) return false; // wdMainTextStory
         }
-        catch (COMException error) when (error.HResult is unchecked((int)0x80020006) or unchecked((int)0x80020003))
+        catch (Exception error) when (error.GetBaseException() is MissingMemberException or
+            COMException { HResult: unchecked((int)0x80020006) or unchecked((int)0x80020003) })
         {
             return false; // RangeFromPoint can return a Shape.
-        }
-        catch (MissingMemberException)
-        {
-            return false;
         }
         Call(hit, "Collapse", 1); // wdCollapseStart
         Call(hit, "Expand", 3); // wdSentence
@@ -372,10 +379,11 @@ internal sealed class WordFocus(nint pane) : IDisposable
                 reader ??= new WordFocus(Pane);
                 reader.BuildPrefetch(this, request, known);
             }
-            catch (Exception error) when (error is COMException or InvalidOperationException or InvalidCastException or
-                Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
+            catch (Exception error) when (IsProviderError(error))
             {
-                // The document may be changing or Word may be busy in the foreground.
+                // A disconnected proxy must not poison future requests on this STA.
+                reader = null;
+                known.Clear();
                 System.Diagnostics.Debug.WriteLine(error);
             }
         }
@@ -432,6 +440,7 @@ internal sealed class WordFocus(nint pane) : IDisposable
             if (!known.TryGetValue(range, out var target))
             {
                 Frame frame = MeasurePrepared(document, range, candidate, layout, lineHeight);
+                if (!Current()) return null;
                 bool nearTable = request.AutoScroll && IsNearTable(candidate, range, paragraphsChecked);
                 if (!Current()) return null;
                 known[range] = target = new PreparedSentence(range, nearTable, frame);
@@ -553,9 +562,11 @@ internal sealed class WordFocus(nint pane) : IDisposable
             if (height <= 0) return null;
             return new Rectangle(x, y, Math.Max(width, 1), height);
         }
-        catch (COMException)
+        catch (Exception error) when (error.GetBaseException() is COMException com &&
+            !IsBusy(com) && com.HResult != unchecked((int)0x80010108))
         {
-            return null; // Word reports an error for ranges outside the viewport.
+            // Offscreen ranges have no coordinates. Busy/disconnected calls must not be cached as offscreen.
+            return null;
         }
     }
 
@@ -568,16 +579,36 @@ internal sealed class WordFocus(nint pane) : IDisposable
 
     // Invoke Word's IDispatch directly so the first click does not initialize a dynamic binder at each call site.
     private static T Get<T>(object target, string property, params object[] args) =>
-        (T)target.GetType().InvokeMember(property, BindingFlags.GetProperty, null, target, args)!;
+        (T)(target.GetType().InvokeMember(property, BindingFlags.GetProperty, null, target, args)
+            ?? (property == "Text" ? "" : throw new InvalidOperationException("Word property unavailable.")));
 
     private static object? Call(object target, string method, params object?[] args) =>
         target.GetType().InvokeMember(method, BindingFlags.InvokeMethod, null, target, args);
 
     private static int DocumentEnd(object document) => Get<int>(Get<object>(document, "Content"), "End");
 
-    private static object GetRange(object document, int start, int end) => Call(document, "Range", start, end)!;
+    private static object GetRange(object document, int start, int end) => Call(document, "Range", start, end)
+        ?? throw new InvalidOperationException("Word range unavailable.");
 
-    internal SelectionGeometry? ReadSelectionGeometry() => Sentence is { } range ? ReadGeometry(range) : null;
+    internal SelectionGeometry? ReadSelectionGeometry()
+    {
+        if (Sentence is not { } range) return null;
+        var geometry = ReadGeometry(range);
+        // A live Word range follows edits. Keep the prefetch origin in sync with it.
+        var bounds = new WordRange(geometry.Start, geometry.End);
+        if (selected != bounds)
+        {
+            InvalidatePrepared();
+            if (geometry.Start >= geometry.End)
+            {
+                selected = null;
+                sentence = null;
+                return null;
+            }
+            selected = bounds;
+        }
+        return geometry;
+    }
 
     private static SelectionGeometry ReadGeometry(object range)
     {

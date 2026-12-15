@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using Microsoft.CSharp.RuntimeBinder;
 using System.Windows.Automation;
 
 internal static class Program
@@ -106,6 +105,7 @@ internal sealed class Resident : ApplicationContext
     private bool autoScroll;
     private bool capturedClick;
     private bool waitingShade;
+    private bool wordSuspended;
 
     private sealed class WordMotion(WordFocus word, nint root, WordFocus.ScrollPlan plan)
     {
@@ -149,10 +149,7 @@ internal sealed class Resident : ApplicationContext
     {
         enabled = !enabled || autoScroll != scroll;
         autoScroll = scroll;
-        StopWordAnimation();
-        word?.Dispose();
-        word = null;
-        ClearWordScroll();
+        ClearWord();
         ClearUia();
         dimmer.Hide();
         if (enabled)
@@ -175,7 +172,8 @@ internal sealed class Resident : ApplicationContext
     {
         tray.Icon = enabled ? SystemIcons.Information : SystemIcons.Application;
         tray.Text = !enabled ? "FocusHelper：オフ"
-            : word?.HasSentence == true || uia?.HasSentence == true || codeHasSentence ? "FocusHelper：文にフォーカス中"
+            : (!wordSuspended && word?.HasSentence == true) || uia?.HasSentence == true || codeHasSentence
+                ? "FocusHelper：文にフォーカス中"
             : "FocusHelper：本文をクリックしてください";
         toggleItem.Text = "自動スクロールあり (Ctrl+Alt+F)";
         toggleItem.Checked = enabled && autoScroll;
@@ -197,6 +195,8 @@ internal sealed class Resident : ApplicationContext
             var root = Native.GetForegroundWindow();
             if (codeWindow && root == uiaRoot)
                 dimmer.BeginInvoke(() => ResetCodeSelection(redraw: true));
+            else if (root == uiaRoot && uia is { } reader)
+                reader.CancelCentering();
             else if (root == documentRoot && word?.HasSentence == true)
                 dimmer.BeginInvoke(() => MarkWordScroll(root));
         }
@@ -206,7 +206,7 @@ internal sealed class Resident : ApplicationContext
             var point = Marshal.PtrToStructure<Native.ScreenPoint>(data);
             nint root = Native.GetForegroundWindow();
             nint pane = Native.WindowFromPoint(point);
-            if (root == uiaRoot && uiaViewport.Contains(point.X, point.Y) &&
+            if (root != 0 && root == uiaRoot && uiaViewport.Contains(point.X, point.Y) &&
                 (pane == root || pane == dimmer.Handle || Native.IsChild(root, pane)))
             {
                 capturedClick = true;
@@ -251,6 +251,9 @@ internal sealed class Resident : ApplicationContext
                     control && !alt && key is 0x23 or 0x24 or 0x26 or 0x28 or 0x50)
                     dimmer.BeginInvoke(() => ResetCodeSelection(redraw: true));
             }
+            if (enabled && uia?.IsCentering == true && key is 0x21 or 0x22 or 0x23 or 0x24 &&
+                Native.GetForegroundWindow() == uiaRoot)
+                uia.CancelCentering();
             if (enabled && word?.HasSentence == true &&
                 (key is 0x21 or 0x22 || key is 0x23 or 0x24 && Native.GetAsyncKeyState(0x11) < 0))
             {
@@ -269,7 +272,7 @@ internal sealed class Resident : ApplicationContext
         }
 
         if (key == 0x1B && message == 0x0100 &&
-            (Native.GetForegroundWindow() == uiaRoot || Native.ClassName(Native.GetForegroundWindow()) == "OpusApp"))
+            (uiaRoot != 0 && Native.GetForegroundWindow() == uiaRoot || Native.ClassName(Native.GetForegroundWindow()) == "OpusApp"))
         {
             if (enabled && capturedKeys.Add(key))
                 dimmer.BeginInvoke(() => { if (enabled) Toggle(autoScroll); });
@@ -367,7 +370,8 @@ internal sealed class Resident : ApplicationContext
         if (codeBusy) return;
         codeBusy = true;
         int request = ++codeRequest;
-        bool IsCurrent() => enabled && request == codeRequest && root == Native.GetForegroundWindow();
+        bool IsCurrent() => enabled && request == codeRequest && root == uiaRoot &&
+            root == Native.GetForegroundWindow() && codeTitle == Native.WindowTitle(root);
         try
         {
             var fragments = await operation(IsCurrent);
@@ -377,17 +381,19 @@ internal sealed class Resident : ApplicationContext
             Render(force: true);
             SetStatus();
         }
-        catch (Exception error) when (error is COMException or ArgumentException or InvalidOperationException or ElementNotAvailableException)
+        catch (Exception error) when (IsDocumentError(error))
         {
-            System.Diagnostics.Debug.WriteLine(error);
+            Debug.WriteLine(error);
+            if (request == codeRequest) ResetCodeSelection(redraw: true);
         }
         finally
         {
             if (request == codeRequest)
             {
                 codeBusy = false;
-                if (IsCurrent() && codeHasSentence && codeMoves.TryDequeue(out int next))
-                    Move(root, next);
+                if (!IsCurrent() || !codeHasSentence) codeMoves.Clear();
+                else if (codeMoves.TryDequeue(out int next))
+                    OnDocument(() => Move(root, next));
             }
         }
     }
@@ -420,6 +426,13 @@ internal sealed class Resident : ApplicationContext
         uiaFragments = [];
     }
 
+    private bool StillForeground(nint root)
+    {
+        if (root == Native.GetForegroundWindow()) return true;
+        dimmer.Hide();
+        return false;
+    }
+
     private void RenderUia(nint root, bool force)
     {
         if (root != uiaRoot)
@@ -446,8 +459,10 @@ internal sealed class Resident : ApplicationContext
                 codeConnectAfter = Environment.TickCount64 + 1500;
             }
             var editorViewport = codeEditor?.Viewport ?? Rectangle.Empty;
+            if (!StillForeground(root)) return;
             if (editorViewport.IsEmpty)
             {
+                if (codeBusy || codeHasSentence) ResetCodeSelection(redraw: false);
                 codeEditor = null;
                 uiaViewport = Rectangle.Empty;
                 dimmer.Hide();
@@ -463,17 +478,20 @@ internal sealed class Resident : ApplicationContext
             return;
         }
         uia ??= UiaFocus.Connect(root);
-        if (uia is null || uia.Viewport.IsEmpty)
+        var viewport = uia?.Viewport ?? Rectangle.Empty;
+        if (uia is null || viewport.IsEmpty)
         {
             uia = null;
+            refresh.Interval = 160;
             uiaViewport = Rectangle.Empty;
             dimmer.Hide();
             return;
         }
 
-        var viewport = uia.Viewport;
         var fragments = uia.Measure(viewport);
+        if (!StillForeground(root)) return;
         if (uia.CenterStep(viewport, fragments)) fragments = [];
+        if (!StillForeground(root)) return;
         refresh.Interval = uia.IsCentering ? 15 : 160;
         if (force || !dimmer.Visible || viewport != uiaViewport || !fragments.AsSpan().SequenceEqual(uiaFragments))
             dimmer.Display(viewport, fragments);
@@ -481,12 +499,24 @@ internal sealed class Resident : ApplicationContext
         uiaFragments = fragments;
     }
 
+    private void ClearWord()
+    {
+        StopWordAnimation();
+        ClearWordScroll();
+        word?.Dispose();
+        word = null;
+        documentRoot = 0;
+        wordSuspended = false;
+        waitingShade = false;
+    }
+
     private void Pick(nint root, nint pane, Point point)
     {
         if (!enabled || root != Native.GetForegroundWindow()) return;
+        if (!Native.IsChild(root, pane) || !Native.IsWindowVisible(pane)) return;
         if (word?.Pane != pane)
         {
-            word?.Dispose();
+            ClearWord();
             word = new WordFocus(pane);
             documentRoot = root;
         }
@@ -494,6 +524,7 @@ internal sealed class Resident : ApplicationContext
         if (!word.Pick(point)) return;
         wordDirection = 1;
         StopWordAnimation();
+        ClearWordScroll();
         Render(force: true);
         SetStatus();
     }
@@ -533,7 +564,26 @@ internal sealed class Resident : ApplicationContext
     {
         if (!enabled) return;
         var root = Native.GetForegroundWindow();
-        if (root != documentRoot) ClearWordScroll();
+        if (word is { } active)
+        {
+            if (!Native.IsChild(documentRoot, active.Pane))
+            {
+                ClearWord();
+                dimmer.Hide();
+                SetStatus();
+            }
+            else if (wordSuspended != (root != documentRoot))
+            {
+                // Keep the reading position, but never reuse geometry across windows.
+                wordSuspended = root != documentRoot;
+                StopWordAnimation();
+                ClearWordScroll();
+                active.InvalidatePrepared();
+                waitingShade = false;
+                force = true;
+                SetStatus();
+            }
+        }
         if (wordMotion is { } motion)
         {
             if (root == motion.Root && Native.ClientBounds(motion.Word.Pane) == motion.Plan.Target.Layout.Viewport)
@@ -550,7 +600,7 @@ internal sealed class Resident : ApplicationContext
             ClearUia();
             dimmer.Hide();
         }
-        if (word is not { HasSentence: true } current)
+        if (wordSuspended || word is not { HasSentence: true } current)
         {
             var panes = Native.DocumentPanes(root);
             var pane = panes.Find(Native.DocumentHasKeyboardFocus);
@@ -581,6 +631,13 @@ internal sealed class Resident : ApplicationContext
         if (Environment.TickCount64 < wordScrollUntil ||
             !force && wordScrollUntil == 0 && current.FrameIsCurrent(viewport, dimmer.Visible)) return;
         var selection = current.ReadSelectionGeometry();
+        if (selection is null)
+        {
+            ClearWord();
+            SetStatus();
+            if (StillForeground(root)) dimmer.Display(viewport, []);
+            return;
+        }
         var anchors = current.Anchors(selection);
         if (wordScrollUntil != 0)
         {
@@ -593,21 +650,19 @@ internal sealed class Resident : ApplicationContext
             ClearWordScroll();
             force = true;
         }
-        if (!force && viewport == lastViewport && anchors == lastAnchors && anchors != (null, null) && dimmer.Visible)
+        if (!force && viewport == lastViewport && anchors == lastAnchors && anchors != (null, null) &&
+            dimmer.Visible && current.ReadLayout(viewport) is null)
             return;
 
         var fragments = current.Measure(selection, anchors);
-        if (root != Native.GetForegroundWindow())
-        {
-            dimmer.Hide();
-            return;
-        }
+        if (!StillForeground(root)) return;
         if (viewport != Native.ClientBounds(current.Pane) || anchors != current.Anchors(current.ReadSelectionGeometry()))
         {
             MarkWordScroll(root);
             return;
         }
 
+        if (!StillForeground(root)) return;
         current.RememberFrame(viewport, anchors, fragments);
         DisplayWordFrame(viewport, anchors, fragments);
         QueueWordPreload(current);
@@ -694,16 +749,25 @@ internal sealed class Resident : ApplicationContext
         if (!keepPrepared) motion.Word.InvalidatePrepared();
     }
 
+    private static bool IsDocumentError(Exception error) =>
+        WordFocus.IsProviderError(error) || error is ElementNotAvailableException or ElementNotEnabledException
+            or ExternalException or NotSupportedException;
+
     private void OnDocument(Action operation)
     {
         try { operation(); }
-        catch (Exception error) when (error is COMException or RuntimeBinderException or InvalidCastException or ElementNotAvailableException or InvalidOperationException)
+        catch (Exception error) when (word is not null && documentRoot == Native.GetForegroundWindow() &&
+            WordFocus.IsBusy(error))
         {
-            System.Diagnostics.Debug.WriteLine(error);
+            // Word can reject calls while editing. Retry geometry on the normal refresh, not in a loop.
             StopWordAnimation();
-            word?.Dispose();
-            word = null;
-            ClearWordScroll();
+            word.InvalidatePrepared();
+            dimmer.Hide();
+        }
+        catch (Exception error) when (IsDocumentError(error))
+        {
+            Debug.WriteLine(error);
+            ClearWord();
             ClearUia();
             dimmer.Hide();
             SetStatus();
@@ -716,9 +780,10 @@ internal sealed class Resident : ApplicationContext
         {
             Native.UnhookWindowsHookEx(mouseHook);
             Native.UnhookWindowsHookEx(keyboardHook);
+            enabled = false;
+            ClearWord();
+            ClearUia();
             refresh.Dispose();
-            StopWordAnimation();
-            word?.Dispose();
             wordAnimation.Dispose();
             tray.Dispose();
             menu.Dispose();

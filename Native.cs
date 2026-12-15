@@ -185,6 +185,6 @@ internal static class Native
     {
         var dispatch = new Guid("00020400-0000-0000-C000-000000000046");
         Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(pane, unchecked((uint)-16), in dispatch, out var result));
-        return result;
+        return result ?? throw new InvalidOperationException("Word の文書ペインを取得できませんでした。");
     }
 }
